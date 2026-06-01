@@ -405,8 +405,8 @@ class TestCheckForUpdate:
     def test_skips_download_if_already_cached(self, _mock_update, tmp_path):
         with patch.dict(os.environ, {"CLOAKBROWSER_CACHE_DIR": str(tmp_path)}):
             # Create the binary dir so it looks already downloaded
-            binary_dir = tmp_path / "chromium-999.0.0.0"
-            binary_dir.mkdir()
+            binary_dir = tmp_path / "browsers" / "yagichrome" / "999"
+            binary_dir.mkdir(parents=True, exist_ok=True)
             with patch("cloakbrowser.download._get_latest_chromium_version", return_value="999.0.0.0"):
                 with patch("cloakbrowser.download._download_and_extract") as mock_dl:
                     result = check_for_update()
