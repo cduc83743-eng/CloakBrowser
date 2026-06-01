@@ -3,37 +3,32 @@
 """
 yagi_apply_patch.py
 ====================
-YagiChrome C++ Source Patcher — Cross-platform, CRLF-safe
+YagiChrome C++ Source Patcher — Chromium 146.0.7680.177
+Cross-platform, CRLF-safe, idempotent.
 
-Thay vì dùng `git apply` (hay bị lỗi CRLF trên Windows runner),
-script này patch TRỰC TIẾP vào file C++ bằng cách tìm kiếm và
-chèn/thay thế chuỗi văn bản — hoàn toàn không phụ thuộc vào
-line endings hay git index.
-
-Tính năng được patch:
+Patch mục tiêu:
   LocationIconView — Omnibox Profile Badge
-    - Đọc "profile.name" từ PrefService của Profile hiện tại
-    - Hiển thị tên đó dưới dạng capsule label trên Omnibox
-    - Hoạt động trên MỌI trang web (HTTP + HTTPS)
-    - Fallback hoàn toàn an toàn khi profile.name rỗng
+  - Hiển thị "profile.name" từ Preferences dạng capsule trên Omnibox
+  - Hoạt động trên MỌI trang web (http + https + chrome://)
+  - Zero-regression: fallback về Chromium gốc khi profile.name rỗng
+
+Dựa trên source code THỰC TẾ của Chromium 146.0.7680.177:
+  Delegate interface chỉ có GetWebContents() (KHÔNG có GetProfile())
+  → Dùng Profile::FromBrowserContext(wc->GetBrowserContext())
 
 Cách dùng:
     python yagi_apply_patch.py --src C:\\chromium\\src
-    python yagi_apply_patch.py --src /path/to/chromium/src --verify
+    python yagi_apply_patch.py --src /chromium/src --verify
 
-Exit codes:
-    0 = Tất cả patch áp dụng thành công
-    1 = Một hoặc nhiều patch thất bại
+Exit codes: 0 = OK, 1 = Lỗi
 """
 
 from __future__ import annotations
-
 import argparse
 import logging
 import sys
 from pathlib import Path
 
-# ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -42,310 +37,368 @@ logging.basicConfig(
 log = logging.getLogger("yagi_patch")
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# PHẦN 1: NỘI DUNG PATCH — Định nghĩa CHÍNH XÁC những gì cần thêm/thay
-# ═════════════════════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════════════
+# FILE 1: location_icon_view.h
+# ═══════════════════════════════════════════════════════════════════════════════
+H_FILE = "chrome/browser/ui/views/location_bar/location_icon_view.h"
 
-# ─── location_icon_view.h ────────────────────────────────────────────────────
-# Thêm khai báo GetCustomProfileName() vào class LocationIconView
-HEADER_FILE = "chrome/browser/ui/views/location_bar/location_icon_view.h"
+# Anchor: dòng raw_ptr<Delegate> — luôn có, duy nhất trong Chromium 146
+# (Chromium 146 dùng DanglingUntriaged annotation)
+H_ANCHOR = "  raw_ptr<Delegate, DanglingUntriaged> delegate_;"
 
-# Tìm dòng khai báo GetText() hoặc ShouldShowLabel() để chèn SAU đó
-HEADER_SEARCH = "  bool ShouldShowLabel() const override;"
-HEADER_INSERT_AFTER = """  bool ShouldShowLabel() const override;
+# Chèn GetCustomProfileName() declaration NGAY TRƯỚC dòng raw_ptr
+H_INSERT = """\
+  // YagiChrome: trả về profile.name từ Preferences, rỗng nếu chưa set.
+  std::u16string GetCustomProfileName() const;
 
-  // YagiChrome: Returns profile.name from Preferences, empty if not set.
-  std::u16string GetCustomProfileName() const;"""
+  raw_ptr<Delegate, DanglingUntriaged> delegate_;"""
 
 
-# ─── location_icon_view.cc ───────────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════════════════════════
+# FILE 2: location_icon_view.cc
+# ═══════════════════════════════════════════════════════════════════════════════
 CC_FILE = "chrome/browser/ui/views/location_bar/location_icon_view.cc"
 
-# 1a. Thêm #include cần thiết — chèn SAU dòng #include <utility>
-CC_INCLUDE_SEARCH = '#include <utility>'
-CC_INCLUDE_INSERT_AFTER = '''#include <utility>
-
+# ── 2a. Thêm #include sau dòng content/public/browser/web_contents.h ──────────
+# (dòng này ĐÃ CÓ trong Chromium 146 — chèn thêm 2 dòng sau nó)
+CC_INC_ANCHOR = '#include "content/public/browser/web_contents.h"'
+CC_INC_INSERT = '''\
+#include "content/public/browser/web_contents.h"
 #include "base/strings/utf_string_conversions.h"
 #include "chrome/browser/profiles/profile.h"
-#include "components/prefs/pref_service.h"
-#include "content/public/browser/web_contents.h"'''
+#include "components/prefs/pref_service.h"'''
 
-# 1b. Thay thế hàm ShouldShowLabel() hiện tại
-CC_SHOULDSHOW_SEARCH = """\
-bool LocationIconView::ShouldShowLabel() const {
-  return IconLabelBubbleView::ShouldShowLabel();
+# ── 2b. Override GetText() ─────────────────────────────────────────────────────
+# Source gốc Chromium 146 (copy chính xác từ source thực tế):
+CC_GETTEXT_ORIGINAL = """\
+std::u16string LocationIconView::GetText() const {
+  if (delegate_->IsEditingOrEmpty()) {
+    return std::u16string();
+  }
+
+  if (delegate_->GetLocationBarModel()->GetURL().SchemeIs(
+          content::kChromeUIScheme) ||
+      (contextual_tasks::ShouldShowExpandedSecurityChip() &&
+       delegate_->GetLocationBarModel()->IsContextualTasksPage())) {
+    return l10n_util::GetStringUTF16(IDS_SHORT_PRODUCT_NAME);
+  }
+
+  if (delegate_->GetLocationBarModel()->GetURL().SchemeIs(url::kFileScheme)) {
+    return l10n_util::GetStringUTF16(IDS_OMNIBOX_FILE);
+  }
+
+  if (delegate_->GetLocationBarModel()->GetURL().SchemeIs(
+          dom_distiller::kDomDistillerScheme)) {
+    return l10n_util::GetStringUTF16(IDS_OMNIBOX_READER_MODE);
+  }
+
+  if (delegate_->GetWebContents()) {
+    // On ChromeOS, this can be called using web_contents from
+    // SimpleWebViewDialog::GetWebContents() which always returns null.
+    // TODO(crbug.com/40501128) Remove the null check and make
+    // SimpleWebViewDialog::GetWebContents return the proper web contents
+    // instead.
+    const std::u16string extension_name =
+        extensions::ui_util::GetEnabledExtensionNameForUrl(
+            delegate_->GetLocationBarModel()->GetURL(),
+            delegate_->GetWebContents()->GetBrowserContext());
+    if (!extension_name.empty()) {
+      return extension_name;
+    }
+  }
+
+  return delegate_->GetLocationBarModel()->GetSecureDisplayText();
 }"""
 
-CC_SHOULDSHOW_REPLACE = """\
-// ═══════════════════════════════════════════════════════════════
-// YagiChrome — Omnibox Profile Badge
-// Đọc profile.name từ PrefService của Profile hiện hành và
-// hiển thị nó như một capsule label cạnh biểu tượng bảo mật.
-// Python launcher (browser.py) ghi profile.name vào Preferences
-// trước khi khởi động trình duyệt.
-// ═══════════════════════════════════════════════════════════════
-std::u16string LocationIconView::GetCustomProfileName() const {
-  if (!delegate_)
-    return std::u16string();
+CC_GETTEXT_PATCHED = """\
+std::u16string LocationIconView::GetText() const {
+  // ── YagiChrome: Profile Badge ──────────────────────────────────────
+  // Nếu profile.name đã được set, trả về tên đó thay vì security text.
+  // Python launcher ghi profile.name vào Preferences trước khi launch.
+  {
+    const std::u16string profile_name = GetCustomProfileName();
+    if (!profile_name.empty()) {
+      return profile_name;
+    }
+  }
+  // ── End YagiChrome ─────────────────────────────────────────────────
 
-  content::WebContents* wc = delegate_->GetWebContents();
-  if (!wc)
+  if (delegate_->IsEditingOrEmpty()) {
     return std::u16string();
+  }
 
-  Profile* profile = Profile::FromBrowserContext(wc->GetBrowserContext());
-  if (!profile)
-    return std::u16string();
+  if (delegate_->GetLocationBarModel()->GetURL().SchemeIs(
+          content::kChromeUIScheme) ||
+      (contextual_tasks::ShouldShowExpandedSecurityChip() &&
+       delegate_->GetLocationBarModel()->IsContextualTasksPage())) {
+    return l10n_util::GetStringUTF16(IDS_SHORT_PRODUCT_NAME);
+  }
 
-  const std::string name = profile->GetPrefs()->GetString("profile.name");
-  if (name.empty())
-    return std::u16string();
+  if (delegate_->GetLocationBarModel()->GetURL().SchemeIs(url::kFileScheme)) {
+    return l10n_util::GetStringUTF16(IDS_OMNIBOX_FILE);
+  }
 
-  return base::UTF8ToUTF16(name);
+  if (delegate_->GetLocationBarModel()->GetURL().SchemeIs(
+          dom_distiller::kDomDistillerScheme)) {
+    return l10n_util::GetStringUTF16(IDS_OMNIBOX_READER_MODE);
+  }
+
+  if (delegate_->GetWebContents()) {
+    // On ChromeOS, this can be called using web_contents from
+    // SimpleWebViewDialog::GetWebContents() which always returns null.
+    // TODO(crbug.com/40501128) Remove the null check and make
+    // SimpleWebViewDialog::GetWebContents return the proper web contents
+    // instead.
+    const std::u16string extension_name =
+        extensions::ui_util::GetEnabledExtensionNameForUrl(
+            delegate_->GetLocationBarModel()->GetURL(),
+            delegate_->GetWebContents()->GetBrowserContext());
+    if (!extension_name.empty()) {
+      return extension_name;
+    }
+  }
+
+  return delegate_->GetLocationBarModel()->GetSecureDisplayText();
 }
 
-bool LocationIconView::ShouldShowLabel() const {
-  // YagiChrome: hiển thị label khi có tên profile, fallback về mặc định.
-  if (!GetCustomProfileName().empty())
+// ── YagiChrome: GetCustomProfileName() implementation ──────────────────────
+// Đọc "profile.name" từ PrefService của Profile hiện hành.
+// API path đúng cho Chromium 146 (Delegate không có GetProfile()):
+//   GetWebContents() → GetBrowserContext() → Profile::FromBrowserContext()
+std::u16string LocationIconView::GetCustomProfileName() const {
+  if (!delegate_) {
+    return std::u16string();
+  }
+  content::WebContents* wc = delegate_->GetWebContents();
+  if (!wc) {
+    return std::u16string();
+  }
+  Profile* profile = Profile::FromBrowserContext(wc->GetBrowserContext());
+  if (!profile) {
+    return std::u16string();
+  }
+  const std::string name = profile->GetPrefs()->GetString("profile.name");
+  if (name.empty()) {
+    return std::u16string();
+  }
+  return base::UTF8ToUTF16(name);
+}
+// ── End YagiChrome ───────────────────────────────────────────────────────────"""
+
+# ── 2c. Override GetShowText() ─────────────────────────────────────────────────
+# Chromium 146 dùng GetShowText() để quyết định có vẽ label không,
+# KHÔNG phải ShouldShowLabel() trực tiếp.
+# Ta override GetShowText() → true khi có profile name.
+CC_SHOWTEXT_ORIGINAL = """\
+bool LocationIconView::GetShowText() const {
+  if (delegate_->IsEditingOrEmpty()) {
+    return false;
+  }
+
+  const auto* location_bar_model = delegate_->GetLocationBarModel();
+  const GURL& url = location_bar_model->GetURL();
+  if (url.SchemeIs(content::kChromeUIScheme) ||
+      url.SchemeIs(extensions::kExtensionScheme) ||
+      url.SchemeIs(url::kFileScheme) ||
+      url.SchemeIs(dom_distiller::kDomDistillerScheme) ||
+      (location_bar_model->IsContextualTasksPage() &&
+       contextual_tasks::ShouldShowExpandedSecurityChip())) {
     return true;
-  return IconLabelBubbleView::ShouldShowLabel();
+  }
+
+  return !location_bar_model->GetSecureDisplayText().empty();
 }"""
 
-# 1c. Thay thế hàm GetText() hiện tại
-CC_GETTEXT_SEARCH = """\
-std::u16string LocationIconView::GetText() const {
-  return IconLabelBubbleView::GetText();
+CC_SHOWTEXT_PATCHED = """\
+bool LocationIconView::GetShowText() const {
+  // ── YagiChrome: luôn hiển thị label khi có tên profile ─────────────
+  if (!GetCustomProfileName().empty()) {
+    return true;
+  }
+  // ── End YagiChrome ──────────────────────────────────────────────────
+
+  if (delegate_->IsEditingOrEmpty()) {
+    return false;
+  }
+
+  const auto* location_bar_model = delegate_->GetLocationBarModel();
+  const GURL& url = location_bar_model->GetURL();
+  if (url.SchemeIs(content::kChromeUIScheme) ||
+      url.SchemeIs(extensions::kExtensionScheme) ||
+      url.SchemeIs(url::kFileScheme) ||
+      url.SchemeIs(dom_distiller::kDomDistillerScheme) ||
+      (location_bar_model->IsContextualTasksPage() &&
+       contextual_tasks::ShouldShowExpandedSecurityChip())) {
+    return true;
+  }
+
+  return !location_bar_model->GetSecureDisplayText().empty();
 }"""
 
-CC_GETTEXT_REPLACE = """\
-std::u16string LocationIconView::GetText() const {
-  // YagiChrome: hiển thị tên profile thay vì text bảo mật mặc định.
-  const std::u16string name = GetCustomProfileName();
-  if (!name.empty())
-    return name;
-  return IconLabelBubbleView::GetText();
-}"""
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# ENGINE: đọc/ghi/patch file
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def read_norm(path: Path) -> str:
+    """Đọc file và normalize CRLF → LF."""
+    return path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# PHẦN 2: ENGINE PATCH — Đọc/ghi file, tìm kiếm chuỗi, chèn/thay thế
-# ═════════════════════════════════════════════════════════════════════════════
-
-def read_file(path: Path) -> str:
-    """Đọc file, normalize line endings về LF để xử lý nhất quán."""
-    raw = path.read_bytes()
-    # Normalize CRLF → LF để tránh mọi vấn đề so sánh chuỗi
-    return raw.replace(b"\r\n", b"\n").decode("utf-8")
-
-
-def write_file(path: Path, content: str) -> None:
-    """Ghi file với LF line endings (chuẩn cho Chromium source)."""
+def write_lf(path: Path, content: str) -> None:
+    """Ghi file với LF (chuẩn Chromium)."""
     path.write_bytes(content.encode("utf-8"))
 
 
-def already_patched(content: str, marker: str) -> bool:
-    """Kiểm tra xem patch đã được áp dụng trước đó chưa."""
-    return marker in content
-
-
-def patch_insert_after(content: str, search: str, insert: str, label: str) -> tuple[str, bool]:
-    """
-    Tìm `search` trong `content` và thay thế bằng `insert`.
-    Trả về (content_mới, success).
-    """
-    if search not in content:
-        log.error("  [%s] Không tìm thấy anchor:\n    %r", label, search[:80])
+def apply_replace(content: str, old: str, new: str, label: str) -> tuple[str, bool]:
+    """Tìm `old` và thay bằng `new`. Trả về (content_mới, success)."""
+    old_norm = old.replace("\r\n", "\n")
+    if old_norm not in content:
+        # Thử tìm mờ: bỏ khoảng trắng thừa ở đầu/cuối từng dòng
+        log.error("  [%s] ✗ Không tìm thấy anchor. Kiểm tra version Chromium.", label)
+        log.debug("  Anchor đầu: %r", old_norm[:120])
         return content, False
-
-    new_content = content.replace(search, insert, 1)
-    log.info("  [%s] ✓ Áp dụng thành công", label)
-    return new_content, True
-
-
-def patch_replace(content: str, search: str, replace: str, label: str) -> tuple[str, bool]:
-    """
-    Tìm `search` trong `content` và thay thế bằng `replace`.
-    Trả về (content_mới, success).
-    """
-    if search not in content:
-        log.error("  [%s] Không tìm thấy đoạn cần thay thế:\n    %r", label, search[:80])
-        return content, False
-
-    new_content = content.replace(search, replace, 1)
-    log.info("  [%s] ✓ Áp dụng thành công", label)
-    return new_content, True
+    result = content.replace(old_norm, new, 1)
+    log.info("  [%s] ✓ OK", label)
+    return result, True
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# PHẦN 3: CÁC HÀM PATCH CHO TỪNG FILE
-# ═════════════════════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════════════
+# PATCH FUNCTIONS
+# ═══════════════════════════════════════════════════════════════════════════════
 
-def patch_header(src_root: Path) -> bool:
-    """Patch location_icon_view.h — thêm khai báo GetCustomProfileName()."""
-    path = src_root / HEADER_FILE
-    log.info("Patching: %s", HEADER_FILE)
-
+def patch_header(src: Path) -> bool:
+    path = src / H_FILE
+    log.info("Patching header: %s", H_FILE)
     if not path.exists():
         log.error("  File không tồn tại: %s", path)
         return False
 
-    content = read_file(path)
+    content = read_norm(path)
 
-    # Kiểm tra đã patch chưa
     if "GetCustomProfileName" in content:
-        log.info("  Đã được patch trước đó — bỏ qua.")
+        log.info("  Đã patch rồi — bỏ qua.")
         return True
 
-    content, ok = patch_insert_after(
-        content,
-        HEADER_SEARCH,
-        HEADER_INSERT_AFTER,
-        label="header:GetCustomProfileName decl",
-    )
+    content, ok = apply_replace(content, H_ANCHOR, H_INSERT, "header:decl")
     if not ok:
         return False
 
-    write_file(path, content)
+    write_lf(path, content)
     return True
 
 
-def patch_cc(src_root: Path) -> bool:
-    """Patch location_icon_view.cc — thêm includes + implement GetCustomProfileName()
-    + override ShouldShowLabel() + override GetText()."""
-    path = src_root / CC_FILE
-    log.info("Patching: %s", CC_FILE)
-
+def patch_cc(src: Path) -> bool:
+    path = src / CC_FILE
+    log.info("Patching implementation: %s", CC_FILE)
     if not path.exists():
         log.error("  File không tồn tại: %s", path)
         return False
 
-    content = read_file(path)
-    all_ok = True
+    content = read_norm(path)
+    ok_all = True
 
-    # ── 1. Thêm #include ──────────────────────────────────────────────────
+    # 1. Thêm #include
     if "chrome/browser/profiles/profile.h" in content:
         log.info("  [cc:includes] Đã có — bỏ qua.")
     else:
-        content, ok = patch_insert_after(
-            content,
-            CC_INCLUDE_SEARCH,
-            CC_INCLUDE_INSERT_AFTER,
-            label="cc:includes",
-        )
-        all_ok = all_ok and ok
+        content, ok = apply_replace(content, CC_INC_ANCHOR, CC_INC_INSERT, "cc:includes")
+        ok_all = ok_all and ok
 
-    # ── 2. Thay thế ShouldShowLabel() + thêm GetCustomProfileName() ───────
+    # 2. Override GetText() + thêm GetCustomProfileName() implementation
     if "GetCustomProfileName" in content:
-        log.info("  [cc:GetCustomProfileName] Đã có — bỏ qua.")
+        log.info("  [cc:GetText+impl] Đã có — bỏ qua.")
     else:
-        content, ok = patch_replace(
-            content,
-            CC_SHOULDSHOW_SEARCH,
-            CC_SHOULDSHOW_REPLACE,
-            label="cc:ShouldShowLabel+GetCustomProfileName",
+        content, ok = apply_replace(
+            content, CC_GETTEXT_ORIGINAL, CC_GETTEXT_PATCHED, "cc:GetText+impl"
         )
-        all_ok = all_ok and ok
+        ok_all = ok_all and ok
 
-    # ── 3. Thay thế GetText() ─────────────────────────────────────────────
-    if "YagiChrome: hiển thị tên profile" in content:
-        log.info("  [cc:GetText] Đã có — bỏ qua.")
+    # 3. Override GetShowText()
+    if "YagiChrome: luôn hiển thị label" in content:
+        log.info("  [cc:GetShowText] Đã có — bỏ qua.")
     else:
-        content, ok = patch_replace(
-            content,
-            CC_GETTEXT_SEARCH,
-            CC_GETTEXT_REPLACE,
-            label="cc:GetText",
+        content, ok = apply_replace(
+            content, CC_SHOWTEXT_ORIGINAL, CC_SHOWTEXT_PATCHED, "cc:GetShowText"
         )
-        all_ok = all_ok and ok
+        ok_all = ok_all and ok
 
-    if all_ok:
-        write_file(path, content)
-    return all_ok
+    if ok_all:
+        write_lf(path, content)
+    return ok_all
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# PHẦN 4: VERIFY — Kiểm tra patch đã áp dụng đúng chưa
-# ═════════════════════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════════════
+# VERIFY
+# ═══════════════════════════════════════════════════════════════════════════════
 
-def verify(src_root: Path) -> bool:
-    """Kiểm tra các marker quan trọng có mặt trong source sau khi patch."""
+def verify(src: Path) -> bool:
     log.info("Verifying patches...")
     checks = [
-        (HEADER_FILE, "GetCustomProfileName",          "Header has decl"),
-        (CC_FILE,     "chrome/browser/profiles/profile.h", "CC has profile.h include"),
-        (CC_FILE,     "content/public/browser/web_contents.h", "CC has web_contents.h include"),
-        (CC_FILE,     "GetCustomProfileName",          "CC has implementation"),
-        (CC_FILE,     "Profile::FromBrowserContext",   "CC uses correct API"),
-        (CC_FILE,     "base::UTF8ToUTF16",             "CC has UTF conversion"),
-        (CC_FILE,     "YagiChrome",                    "CC has YagiChrome marker"),
+        (H_FILE,  "GetCustomProfileName",           "Header: khai báo GetCustomProfileName()"),
+        (CC_FILE, "chrome/browser/profiles/profile.h", "CC: include profile.h"),
+        (CC_FILE, "base/strings/utf_string_conversions.h", "CC: include utf_string_conversions.h"),
+        (CC_FILE, "Profile::FromBrowserContext",    "CC: dùng đúng API Chromium 146"),
+        (CC_FILE, "base::UTF8ToUTF16",              "CC: chuyển đổi UTF-8 → UTF-16"),
+        (CC_FILE, "GetCustomProfileName() const",   "CC: implementation đầy đủ"),
+        (CC_FILE, "YagiChrome: luôn hiển thị label","CC: GetShowText() override"),
+        (CC_FILE, "YagiChrome: Profile Badge",      "CC: GetText() override"),
     ]
-
     all_ok = True
-    for rel_path, marker, description in checks:
-        path = src_root / rel_path
-        if not path.exists():
-            log.error("  ✗ File missing: %s", rel_path)
+    for rel, marker, desc in checks:
+        p = src / rel
+        if not p.exists():
+            log.error("  ✗ File không tồn tại: %s", rel)
             all_ok = False
             continue
-        content = read_file(path)
-        if marker in content:
-            log.info("  ✓ %s", description)
+        if marker in read_norm(p):
+            log.info("  ✓ %s", desc)
         else:
-            log.error("  ✗ MISSING: %s  (marker: %r)", description, marker)
+            log.error("  ✗ THIẾU: %s", desc)
             all_ok = False
-
     return all_ok
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# PHẦN 5: MAIN
-# ═════════════════════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════════════
+# MAIN
+# ═══════════════════════════════════════════════════════════════════════════════
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="YagiChrome C++ Source Patcher — CRLF-safe, idempotent"
+    p = argparse.ArgumentParser(
+        description="YagiChrome CRLF-safe C++ Patcher — Chromium 146"
     )
-    parser.add_argument(
-        "--src",
-        required=True,
-        help="Đường dẫn thư mục gốc Chromium source (chứa thư mục chrome/)",
-    )
-    parser.add_argument(
-        "--verify",
-        action="store_true",
-        help="Chỉ kiểm tra patch đã áp dụng chưa, không ghi file",
-    )
-    args = parser.parse_args()
+    p.add_argument("--src", required=True,
+                   help="Thư mục gốc Chromium source (chứa thư mục chrome/)")
+    p.add_argument("--verify", action="store_true",
+                   help="Chỉ kiểm tra, không ghi file")
+    args = p.parse_args()
 
-    src_root = Path(args.src).resolve()
-    log.info("Chromium source root: %s", src_root)
+    src = Path(args.src).resolve()
+    log.info("Chromium source: %s", src)
 
-    # Kiểm tra src_root hợp lệ
-    if not (src_root / "chrome").exists():
-        log.error("Không tìm thấy thư mục 'chrome/' trong: %s", src_root)
-        log.error("Hãy chắc chắn --src trỏ đúng vào thư mục gốc Chromium source.")
+    if not (src / "chrome").exists():
+        log.error("Không tìm thấy chrome/ trong: %s", src)
         return 1
 
     if args.verify:
-        return 0 if verify(src_root) else 1
-
-    # ── Áp dụng patches ───────────────────────────────────────────────────
-    log.info("=" * 60)
-    log.info("  YagiChrome Omnibox Badge — Applying C++ Patches")
-    log.info("=" * 60)
-
-    results = [
-        patch_header(src_root),
-        patch_cc(src_root),
-    ]
+        return 0 if verify(src) else 1
 
     log.info("=" * 60)
-    if all(results):
-        log.info("  ✅ TẤT CẢ PATCH ÁP DỤNG THÀNH CÔNG")
+    log.info("  YagiChrome — Applying C++ Patches (Chromium 146)")
+    log.info("=" * 60)
+
+    ok = all([
+        patch_header(src),
+        patch_cc(src),
+    ])
+
+    log.info("=" * 60)
+    if ok:
+        log.info("  ✅ PATCH THÀNH CÔNG")
         log.info("=" * 60)
-        # Tự động verify sau khi patch
-        return 0 if verify(src_root) else 1
+        return 0 if verify(src) else 1
     else:
-        log.error("  ❌ MỘT HOẶC NHIỀU PATCH THẤT BẠI — xem log bên trên")
+        log.error("  ❌ PATCH THẤT BẠI — xem log bên trên")
         log.info("=" * 60)
         return 1
 
