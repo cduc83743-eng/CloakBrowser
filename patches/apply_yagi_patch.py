@@ -8,21 +8,30 @@ def patch_file(filepath, target, replacement):
         
     with open(filepath, 'r', encoding='utf-8') as f:
         content = f.read()
-    if target in content:
-        content = content.replace(target, replacement)
-        with open(filepath, 'w', encoding='utf-8') as f:
+        
+    # Detect line ending of the file dynamically
+    newline = "\r\n" if "\r\n" in content else "\n"
+    
+    # Normalize search target and replacement to match the file's line ending
+    normalized_target = target.replace("\r\n", "\n").replace("\n", newline)
+    normalized_replacement = replacement.replace("\r\n", "\n").replace("\n", newline)
+    
+    if normalized_target in content:
+        content = content.replace(normalized_target, normalized_replacement)
+        with open(filepath, 'w', encoding='utf-8', newline="") as f: # newline="" preserves the written line endings
             f.write(content)
         print(f"Successfully patched {filepath}")
     else:
         print(f"Error: Target string not found in {filepath}!")
         print("Target string was:")
-        print(target)
+        print(repr(normalized_target))
         sys.exit(1)
 
 # 1. Patch LocationIconView.h
 header_path = "chrome/browser/ui/views/location_bar/location_icon_view.h"
-h_target = "  std::u16string GetText() const override;\n  bool ShouldShowLabel() const override;"
-h_replacement = "  std::u16string GetText() const override;\n  bool ShouldShowLabel() const override;\n  std::u16string GetCustomProfileName() const;"
+# We search for a single line to completely avoid line ending issues
+h_target = "  bool ShouldShowLabel() const override;"
+h_replacement = "  bool ShouldShowLabel() const override;\n  std::u16string GetCustomProfileName() const;"
 
 patch_file(header_path, h_target, h_replacement)
 
@@ -48,20 +57,22 @@ patch_file(cc_path, gt_target, gt_replacement)
 with open(cc_path, 'r', encoding='utf-8') as f:
     cc_content = f.read()
 
-cc_helper = """
-std::u16string LocationIconView::GetCustomProfileName() const {
+# Dynamically detect newline for the helper append
+cc_newline = "\r\n" if "\r\n" in cc_content else "\n"
+cc_helper = f"""
+std::u16string LocationIconView::GetCustomProfileName() const {{
   Profile* profile = delegate_->GetProfile();
-  if (profile) {
+  if (profile) {{
     std::string profile_name = profile->GetPrefs()->GetString("profile.name");
-    if (!profile_name.empty()) {
+    if (!profile_name.empty()) {{
       return std::u16string(profile_name.begin(), profile_name.end());
-    }
-  }
+    }}
+  }}
   return std::u16string();
-}
-"""
+}}
+""".replace("\n", cc_newline)
 
 if "LocationIconView::GetCustomProfileName" not in cc_content:
-    with open(cc_path, 'a', encoding='utf-8') as f:
+    with open(cc_path, 'a', encoding='utf-8', newline="") as f:
         f.write(cc_helper)
     print("Appended GetCustomProfileName to location_icon_view.cc successfully.")
