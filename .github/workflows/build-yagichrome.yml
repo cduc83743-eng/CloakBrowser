@@ -54,8 +54,8 @@ jobs:
           cd src
           # Configure gclient to recognize our src checkout
           gclient config --unmanaged https://chromium.googlesource.com/chromium/src.git
-          # Sync dependencies matching this tag with shallow option (verbose to prevent stall timeouts)
-          gclient sync --no-history --shallow --verbose
+          # Sync dependencies matching this tag (remove shallow to guarantee pinned commits like ANGLE download successfully)
+          gclient sync --no-history --verbose
 
       - name: Apply C++ Patches
         run: |
