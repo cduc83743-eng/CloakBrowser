@@ -29,9 +29,9 @@ def patch_file(filepath, target, replacement):
 
 # 1. Patch LocationIconView.h
 header_path = "chrome/browser/ui/views/location_bar/location_icon_view.h"
-# We search for a single line to completely avoid line ending issues
-h_target = "  bool ShouldShowLabel() const override;"
-h_replacement = "  bool ShouldShowLabel() const override;\n  std::u16string GetCustomProfileName() const;"
+# We search for the guaranteed line in the header and inject our overrides/declarations next to it
+h_target = "  bool ShouldShowLabelAfterAnimation() const override;"
+h_replacement = "  bool ShouldShowLabelAfterAnimation() const override;\n  bool ShouldShowLabel() const override;\n  std::u16string GetCustomProfileName() const;"
 
 patch_file(header_path, h_target, h_replacement)
 
@@ -43,23 +43,24 @@ inc_target = '#include "chrome/browser/ui/views/location_bar/location_icon_view.
 inc_replacement = '#include "chrome/browser/ui/views/location_bar/location_icon_view.h"\n#include "chrome/browser/profiles/profile.h"\n#include "components/prefs/pref_service.h"'
 patch_file(cc_path, inc_target, inc_replacement)
 
-# Inject check at top of ShouldShowLabel
-ssl_target = "bool LocationIconView::ShouldShowLabel() const {"
-ssl_replacement = "bool LocationIconView::ShouldShowLabel() const {\n  if (!GetCustomProfileName().empty()) {\n    return true;\n  }"
-patch_file(cc_path, ssl_target, ssl_replacement)
-
 # Inject check at top of GetText
 gt_target = "std::u16string LocationIconView::GetText() const {"
 gt_replacement = "std::u16string LocationIconView::GetText() const {\n  std::u16string custom_name = GetCustomProfileName();\n  if (!custom_name.empty()) {\n    return custom_name;\n  }"
 patch_file(cc_path, gt_target, gt_replacement)
 
-# Append Helper method to the end of the file
+# Append both ShouldShowLabel() and GetCustomProfileName() helper methods to the end of the file
 with open(cc_path, 'r', encoding='utf-8') as f:
     cc_content = f.read()
 
-# Dynamically detect newline for the helper append
 cc_newline = "\r\n" if "\r\n" in cc_content else "\n"
-cc_helper = f"""
+cc_helpers = f"""
+bool LocationIconView::ShouldShowLabel() const {{
+  if (!GetCustomProfileName().empty()) {{
+    return true;
+  }}
+  return IconLabelBubbleView::ShouldShowLabel();
+}}
+
 std::u16string LocationIconView::GetCustomProfileName() const {{
   Profile* profile = delegate_->GetProfile();
   if (profile) {{
@@ -74,5 +75,5 @@ std::u16string LocationIconView::GetCustomProfileName() const {{
 
 if "LocationIconView::GetCustomProfileName" not in cc_content:
     with open(cc_path, 'a', encoding='utf-8', newline="") as f:
-        f.write(cc_helper)
-    print("Appended GetCustomProfileName to location_icon_view.cc successfully.")
+        f.write(cc_helpers)
+    print("Appended ShouldShowLabel and GetCustomProfileName to location_icon_view.cc successfully.")
