@@ -1,25 +1,27 @@
-name: Build Patched YagiChrome Binary
+name: Build YagiChrome — Omnibox Badge Binary
 
 # ═══════════════════════════════════════════════════════════════════
-#  YagiChrome Build Pipeline — Chromium 146.0.7680.177
+#  Pipeline biên dịch YagiChrome — Chromium 146.0.7680.177
+#  Sử dụng Python script để patch thay vì git apply
+#  (tránh lỗi CRLF line endings trên Windows runner)
 #
-#  What this workflow does:
-#    1. Cleans disk on the GitHub Runner (Windows 2022) to gain ~50 GB
-#    2. Installs depot_tools and configures MSVC toolchain
-#    3. Shallow-clones Chromium src at exact tag 146.0.7680.177
-#    4. Runs gclient sync (shallow/no-history) for required deps only
-#    5. Applies YagiChrome C++ patch (omnibox profile badge)
-#    6. Generates GN build config (official release, x64, no symbols)
-#    7. Compiles chrome.exe + chrome.dll via autoninja
-#    8. Downloads rcedit, embeds goc.png logo + version strings
-#    9. Packages all assets into yagichrome-win64.zip
-#   10. Creates/updates a GitHub Release with the zip artifact
+#  Các bước:
+#    1.  Dọn disk — giải phóng ~50 GB trên Windows 2022 runner
+#    2.  Cài đặt depot_tools + cấu hình Git
+#    3.  Bootstrap gclient
+#    4.  Shallow-clone Chromium tại đúng tag 146.0.7680.177
+#    5.  gclient sync (shallow, no-history)
+#    6.  Chạy yagi_apply_patch.py — patch C++ trực tiếp (CRLF-safe)
+#    7.  Verify patch đã áp dụng đúng
+#    8.  gn gen — tạo build configuration
+#    9.  autoninja — compile chrome.dll + chrome.exe
+#   10.  rcedit — nhúng logo goc.png + version strings
+#   11.  Đóng gói + tạo GitHub Release
 # ═══════════════════════════════════════════════════════════════════
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
     paths:
       - 'patches/**'
       - 'images/**'
@@ -27,17 +29,17 @@ on:
   workflow_dispatch:
     inputs:
       force_rebuild:
-        description: 'Force rebuild even if no patch changes'
+        description: 'Force full rebuild'
         required: false
         default: 'false'
         type: boolean
 
 env:
-  CHROMIUM_TAG: "146.0.7680.177"
-  CHROMIUM_SRC: "C:\\chromium\\src"
-  DEPOT_TOOLS_DIR: "C:\\depot_tools"
-  BUILD_OUT: "C:\\chromium\\src\\out\\Default"
-  RCEDIT_URL: "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe"
+  CHROMIUM_TAG:    "146.0.7680.177"
+  CHROMIUM_SRC:    'C:\chromium\src'
+  DEPOT_TOOLS:     'C:\depot_tools'
+  BUILD_OUT:       'C:\chromium\src\out\Default'
+  RCEDIT_URL:      "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe"
 
 jobs:
   build-windows:
@@ -45,93 +47,91 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      # ──────────────────────────────────────────────────────────────
+
+      # ══════════════════════════════════════════════════════════════
       # STEP 0 — Checkout
-      # ──────────────────────────────────────────────────────────────
+      # ══════════════════════════════════════════════════════════════
       - name: Checkout YagiChrome repository
         uses: actions/checkout@v4
 
-      # ──────────────────────────────────────────────────────────────
-      # STEP 1 — Disk Cleanup (critical on GitHub Runner ~14 GB free)
-      # Removes pre-installed tools we do not need to free ~50 GB.
-      # ──────────────────────────────────────────────────────────────
-      - name: Free disk space (remove unused toolchains & SDKs)
+      # ══════════════════════════════════════════════════════════════
+      # STEP 1 — Dọn disk (QUAN TRỌNG: runner chỉ có ~14 GB mặc định)
+      # Xóa các toolchain không cần thiết → giải phóng ~50 GB
+      # ══════════════════════════════════════════════════════════════
+      - name: Free disk space (~50 GB)
         shell: pwsh
         run: |
-          Write-Host "=== Disk before cleanup ==="
+          Write-Host "=== Disk TRƯỚC khi dọn ==="
           Get-PSDrive C | Select-Object Used, Free
 
-          # Remove Android SDK, Java SDKs, .NET SDKs, Go, Rust toolchains
-          $dirs = @(
-            "C:\Android",
-            "C:\hostedtoolcache\windows\go",
-            "C:\hostedtoolcache\windows\Ruby",
-            "C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk",
-            "C:\hostedtoolcache\windows\Java_Microsoft_jdk",
-            "C:\Program Files\dotnet\sdk",
-            "C:\Program Files\dotnet\shared\Microsoft.AspNetCore.App",
-            "C:\Program Files (x86)\Microsoft Visual Studio\Installer\resources\app\ServiceHub\Services",
-            "C:\ProgramData\chocolatey\lib"
+          $remove = @(
+            'C:\Android',
+            'C:\hostedtoolcache\windows\go',
+            'C:\hostedtoolcache\windows\Ruby',
+            'C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk',
+            'C:\hostedtoolcache\windows\Java_Microsoft_jdk',
+            'C:\hostedtoolcache\windows\PyPy',
+            'C:\Program Files\dotnet\sdk',
+            'C:\Program Files\dotnet\shared\Microsoft.AspNetCore.App',
+            'C:\Program Files\Microsoft SQL Server',
+            'C:\Program Files\MySQL',
+            'C:\Program Files\PostgreSQL',
+            'C:\ProgramData\chocolatey\lib'
           )
-          foreach ($d in $dirs) {
+          foreach ($d in $remove) {
             if (Test-Path $d) {
-              Write-Host "Removing: $d"
+              Write-Host "Xóa: $d"
               Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue
             }
           }
 
-          Write-Host "=== Disk after cleanup ==="
+          Write-Host "=== Disk SAU khi dọn ==="
           Get-PSDrive C | Select-Object Used, Free
 
-      # ──────────────────────────────────────────────────────────────
-      # STEP 2 — Install Prerequisites
-      # ──────────────────────────────────────────────────────────────
-      - name: Install depot_tools and configure Git
+      # ══════════════════════════════════════════════════════════════
+      # STEP 2 — Cài depot_tools + cấu hình Git
+      # ══════════════════════════════════════════════════════════════
+      - name: Install depot_tools
         shell: pwsh
         run: |
-          # Git globals required by depot_tools bootstrap
           git config --global user.name  "YagiChromeBuilder"
           git config --global user.email "builder@yagilogin.com"
           git config --global core.autocrlf false
           git config --global core.filemode false
-          git config --global depot-tools.allowGlobalGitConfig true
           git config --global protocol.version 2
+          git config --global depot-tools.allowGlobalGitConfig true
 
-          # Clone depot_tools
           Write-Host "Cloning depot_tools..."
-          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git $env:DEPOT_TOOLS_DIR
+          git clone --depth 1 `
+            https://chromium.googlesource.com/chromium/tools/depot_tools.git `
+            $env:DEPOT_TOOLS
 
-          # Persist PATH for subsequent steps
-          "$env:DEPOT_TOOLS_DIR" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$env:DEPOT_TOOLS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "depot_tools: OK"
 
-          Write-Host "depot_tools installed at: $env:DEPOT_TOOLS_DIR"
-
-      # ──────────────────────────────────────────────────────────────
-      # STEP 3 — Configure MSVC toolchain (depot_tools bootstrap)
-      # ──────────────────────────────────────────────────────────────
-      - name: Bootstrap depot_tools (gclient self-update)
+      # ══════════════════════════════════════════════════════════════
+      # STEP 3 — Bootstrap gclient
+      # ══════════════════════════════════════════════════════════════
+      - name: Bootstrap gclient
         shell: pwsh
         run: |
           $env:DEPOT_TOOLS_WIN_TOOLCHAIN = "0"
-          $env:PATH = "$env:DEPOT_TOOLS_DIR;$env:PATH"
-          # Trigger bootstrap (downloads Python 3, cipd tools, etc.)
-          & gclient --version
-          Write-Host "depot_tools bootstrap complete."
+          $env:PATH = "$env:DEPOT_TOOLS;$env:PATH"
+          gclient --version
+          Write-Host "gclient bootstrap: OK"
 
-      # ──────────────────────────────────────────────────────────────
-      # STEP 4 — Shallow-clone Chromium at exact tag
-      # Using Direct Tag Shallow Clone: fastest possible method
-      # Avoids fetching full history — saves 30+ GB and 2+ hours.
-      # ──────────────────────────────────────────────────────────────
-      - name: Shallow-clone Chromium src at tag ${{ env.CHROMIUM_TAG }}
+      # ══════════════════════════════════════════════════════════════
+      # STEP 4 — Shallow-clone Chromium tại đúng tag
+      # Direct Tag Shallow Clone: nhanh nhất, tiết kiệm disk nhất
+      # ══════════════════════════════════════════════════════════════
+      - name: Clone Chromium source (shallow tag ${{ env.CHROMIUM_TAG }})
         shell: pwsh
         run: |
-          $env:PATH = "$env:DEPOT_TOOLS_DIR;$env:PATH"
+          $env:PATH = "$env:DEPOT_TOOLS;$env:PATH"
 
-          Write-Host "Creating C:\chromium directory..."
           New-Item -ItemType Directory -Force -Path "C:\chromium" | Out-Null
 
-          Write-Host "Cloning Chromium at tag $env:CHROMIUM_TAG (depth=1)..."
+          Write-Host "Cloning Chromium $env:CHROMIUM_TAG (depth=1)..."
           git clone `
             --depth 1 `
             --branch $env:CHROMIUM_TAG `
@@ -141,66 +141,71 @@ jobs:
             $env:CHROMIUM_SRC
 
           Set-Location $env:CHROMIUM_SRC
-          Write-Host "Chromium source cloned. HEAD:"
-          git log --oneline -1
+          Write-Host "HEAD:" (git log --oneline -1)
 
-      # ──────────────────────────────────────────────────────────────
-      # STEP 5 — gclient sync (shallow deps only)
-      # --no-history + --shallow significantly reduces data downloaded
-      # --nohooks avoids running hooks before the patch is applied
-      # ──────────────────────────────────────────────────────────────
-      - name: gclient sync (shallow, no history, no hooks)
+      # ══════════════════════════════════════════════════════════════
+      # STEP 5 — gclient sync (shallow, no-history)
+      # ══════════════════════════════════════════════════════════════
+      - name: gclient sync
         shell: pwsh
         run: |
-          $env:PATH = "$env:DEPOT_TOOLS_DIR;$env:PATH"
+          $env:PATH = "$env:DEPOT_TOOLS;$env:PATH"
           $env:DEPOT_TOOLS_WIN_TOOLCHAIN = "0"
           Set-Location $env:CHROMIUM_SRC
 
-          # Tell gclient that this is an unmanaged src checkout
-          gclient config --unmanaged https://chromium.googlesource.com/chromium/src.git
+          gclient config --unmanaged `
+            https://chromium.googlesource.com/chromium/src.git
 
-          Write-Host "Running gclient sync (shallow, no-history, no-hooks)..."
-          gclient sync `
-            --no-history `
-            --shallow `
-            --nohooks `
-            --force
+          Write-Host "Syncing dependencies (shallow, no-history)..."
+          gclient sync --no-history --shallow --nohooks --force
 
-          Write-Host "Running gclient hooks..."
+          Write-Host "Running hooks..."
           gclient runhooks
 
-      # ──────────────────────────────────────────────────────────────
-      # STEP 6 — Apply C++ patches
-      # ──────────────────────────────────────────────────────────────
-      - name: Apply YagiChrome C++ omnibox badge patch
+      # ══════════════════════════════════════════════════════════════
+      # STEP 6 — Áp dụng patch bằng Python script (CRLF-safe)
+      # KHÔNG dùng git apply để tránh lỗi line endings trên Windows
+      # ══════════════════════════════════════════════════════════════
+      - name: Apply YagiChrome C++ patch (Python — CRLF-safe)
         shell: pwsh
         run: |
-          Set-Location $env:CHROMIUM_SRC
+          $patchScript = "${{ github.workspace }}\patches\yagi_apply_patch.py"
 
-          $patchFile = "${{ github.workspace }}\patches\yagi_omnibox_badge.patch"
-          Write-Host "Applying patch: $patchFile"
+          Write-Host "Chạy Python patch script..."
+          python $patchScript --src $env:CHROMIUM_SRC
 
-          git apply --verbose --whitespace=fix $patchFile
           if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error::Patch application failed! Check patch file against Chromium $env:CHROMIUM_TAG"
+            Write-Host "::error::Patch thất bại! Xem log chi tiết bên trên."
             exit 1
           }
+          Write-Host "Patch: OK"
 
-          Write-Host "Patch applied successfully."
-          git diff --stat HEAD
-
-      # ──────────────────────────────────────────────────────────────
-      # STEP 7 — Generate GN build configuration
-      # Flags tuned for: fast build, official release, no debug symbols
-      # ──────────────────────────────────────────────────────────────
-      - name: Generate GN build configuration
+      # ══════════════════════════════════════════════════════════════
+      # STEP 7 — Verify patch (kiểm tra lại lần nữa cho chắc)
+      # ══════════════════════════════════════════════════════════════
+      - name: Verify patch applied correctly
         shell: pwsh
         run: |
-          $env:PATH = "$env:DEPOT_TOOLS_DIR;$env:PATH"
+          $patchScript = "${{ github.workspace }}\patches\yagi_apply_patch.py"
+          python $patchScript --src $env:CHROMIUM_SRC --verify
+
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Verify thất bại — source không đúng sau khi patch."
+            exit 1
+          }
+          Write-Host "Verify: OK"
+
+      # ══════════════════════════════════════════════════════════════
+      # STEP 8 — gn gen — tạo Ninja build configuration
+      # Flags tối ưu: official release, no symbols, no PGO, no LTO
+      # ══════════════════════════════════════════════════════════════
+      - name: Generate GN build config
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:DEPOT_TOOLS;$env:PATH"
           $env:DEPOT_TOOLS_WIN_TOOLCHAIN = "0"
           Set-Location $env:CHROMIUM_SRC
 
-          # Build args — official release, x64, minimal symbols, fast build
           $gnArgs = @(
             'is_debug=false',
             'target_cpu=\"x64\"',
@@ -216,253 +221,210 @@ jobs:
 
           Write-Host "GN args: $gnArgs"
           gn gen out/Default --args=$gnArgs
+          Write-Host "GN gen: OK"
 
-          Write-Host "GN configuration generated."
-
-      # ──────────────────────────────────────────────────────────────
-      # STEP 8 — Compile
-      # autoninja auto-detects optimal -j core count
-      # ──────────────────────────────────────────────────────────────
-      - name: Compile chrome.exe and chrome.dll
+      # ══════════════════════════════════════════════════════════════
+      # STEP 9 — Compile
+      # autoninja tự chọn số job tối ưu
+      # ══════════════════════════════════════════════════════════════
+      - name: Compile chrome.exe + chrome.dll
         shell: pwsh
         run: |
-          $env:PATH = "$env:DEPOT_TOOLS_DIR;$env:PATH"
+          $env:PATH = "$env:DEPOT_TOOLS;$env:PATH"
           $env:DEPOT_TOOLS_WIN_TOOLCHAIN = "0"
           Set-Location $env:CHROMIUM_SRC
 
-          Write-Host "Starting compilation with autoninja..."
+          Write-Host "Bắt đầu compile..."
           autoninja -C out/Default chrome chrome_dll
 
           if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error::Compilation failed!"
+            Write-Host "::error::Compile thất bại!"
             exit 1
           }
-          Write-Host "Compilation successful."
+          Write-Host "Compile: OK"
 
-      # ──────────────────────────────────────────────────────────────
-      # STEP 9 — Download rcedit and embed YagiChrome branding
-      # Embeds: goc.png logo → .ico, version strings (ProductName etc.)
-      # ──────────────────────────────────────────────────────────────
+      # ══════════════════════════════════════════════════════════════
+      # STEP 10 — Branding: nhúng logo goc.png + version strings
+      # ══════════════════════════════════════════════════════════════
       - name: Download rcedit
         shell: pwsh
         run: |
-          $rceditPath = "${{ github.workspace }}\rcedit-x64.exe"
-          Write-Host "Downloading rcedit from $env:RCEDIT_URL ..."
-          Invoke-WebRequest -Uri $env:RCEDIT_URL -OutFile $rceditPath
-          Write-Host "rcedit downloaded to: $rceditPath"
+          Invoke-WebRequest -Uri $env:RCEDIT_URL `
+            -OutFile "${{ github.workspace }}\rcedit.exe"
+          Write-Host "rcedit: downloaded"
 
-      - name: Install Python Pillow and generate YagiChrome .ico
+      - name: Generate ICO from goc.png
         shell: pwsh
         run: |
-          # Install Pillow for ICO generation
-          pip install Pillow --quiet
-
           $pngPath = "${{ github.workspace }}\images\goc.png"
           $icoPath = "${{ github.workspace }}\yagichrome.ico"
 
           if (-not (Test-Path $pngPath)) {
-            Write-Host "::warning::goc.png not found at $pngPath — skipping icon embedding. Place goc.png in images/ folder."
-            # Create a placeholder flag file so subsequent steps know to skip
-            "SKIP_ICON" | Out-File "${{ github.workspace }}\skip_icon.flag"
-          } else {
-            Write-Host "Generating multi-size ICO from $pngPath ..."
+            Write-Host "::warning::images/goc.png không tồn tại — bỏ qua bước embed icon."
+            "NO_ICON" | Out-File "${{ github.workspace }}\no_icon.flag"
+            exit 0
+          }
 
-            $pyScript = @"
+          pip install Pillow --quiet
+
+          $py = @"
 from PIL import Image
-import sys, os
-
-png_path = sys.argv[1]
-ico_path = sys.argv[2]
-
-img = Image.open(png_path).convert('RGBA')
+import sys
+png, ico = sys.argv[1], sys.argv[2]
+img = Image.open(png).convert('RGBA')
 w, h = img.size
-
-# Scan for bounding box of non-transparent pixels
+# Tight crop
 min_x, min_y, max_x, max_y = w, h, 0, 0
 for y in range(h):
     for x in range(w):
-        r, g, b, a = img.getpixel((x, y))
-        if a > 10:
-            if x < min_x: min_x = x
-            if y < min_y: min_y = y
-            if x > max_x: max_x = x
-            if y > max_y: max_y = y
-
-cropped = img.crop((min_x, min_y, max_x + 1, max_y + 1))
-cw, ch = cropped.size
-side = max(cw, ch)
-square = Image.new('RGBA', (side, side), (0, 0, 0, 0))
-square.paste(cropped, ((side - cw) // 2, (side - ch) // 2))
-
-sizes = [(256,256),(128,128),(64,64),(48,48),(32,32),(24,24),(16,16)]
-frames = [square.resize(s, Image.Resampling.LANCZOS) for s in sizes]
-frames[0].save(ico_path, format='ICO', append_images=frames[1:],
-               sizes=sizes)
-print(f'ICO written to: {ico_path}')
+        if img.getpixel((x, y))[3] > 10:
+            min_x=min(min_x,x); min_y=min(min_y,y)
+            max_x=max(max_x,x); max_y=max(max_y,y)
+cr = img.crop((min_x, min_y, max_x+1, max_y+1))
+s = max(cr.size)
+sq = Image.new('RGBA',(s,s),(0,0,0,0))
+sq.paste(cr,((s-cr.width)//2,(s-cr.height)//2))
+sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(24,24),(16,16)]
+frames=[sq.resize(sz,Image.Resampling.LANCZOS) for sz in sizes]
+frames[0].save(ico,format='ICO',append_images=frames[1:],sizes=sizes)
+print(f'ICO saved: {ico}')
 "@
-            $pyScript | python - $pngPath $icoPath
-
-            if ($LASTEXITCODE -ne 0) {
-              Write-Host "::warning::ICO generation failed — skipping icon embedding."
-              "SKIP_ICON" | Out-File "${{ github.workspace }}\skip_icon.flag"
-            } else {
-              Write-Host "ICO generated successfully: $icoPath"
-            }
+          $py | python - $pngPath $icoPath
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning::Tạo ICO thất bại — bỏ qua embed icon."
+            "NO_ICON" | Out-File "${{ github.workspace }}\no_icon.flag"
           }
 
-      - name: Embed YagiChrome branding into binaries (rcedit)
+      - name: Embed YagiChrome branding (rcedit)
         shell: pwsh
         run: |
-          $rcedit   = "${{ github.workspace }}\rcedit-x64.exe"
-          $icoPath  = "${{ github.workspace }}\yagichrome.ico"
-          $skipIcon = Test-Path "${{ github.workspace }}\skip_icon.flag"
+          $rcedit  = "${{ github.workspace }}\rcedit.exe"
+          $ico     = "${{ github.workspace }}\yagichrome.ico"
+          $noIcon  = Test-Path "${{ github.workspace }}\no_icon.flag"
 
           $binaries = @(
             "$env:BUILD_OUT\chrome.exe",
             "$env:BUILD_OUT\chrome_proxy.exe"
           )
 
-          $versionStrings = @{
-            "FileDescription"  = "YagiBrowser"
-            "ProductName"      = "YagiBrowser"
-            "CompanyName"      = "YagiLogin"
-            "LegalCopyright"   = "Copyright (C) 2026 YagiLogin"
-            "InternalName"     = "yagichrome.exe"
-            "OriginalFilename" = "yagichrome.exe"
+          $ver = @{
+            FileDescription  = "YagiBrowser"
+            ProductName      = "YagiBrowser"
+            CompanyName      = "YagiLogin"
+            LegalCopyright   = "Copyright (C) 2026 YagiLogin"
+            InternalName     = "yagichrome.exe"
+            OriginalFilename = "yagichrome.exe"
           }
 
           foreach ($bin in $binaries) {
             if (-not (Test-Path $bin)) {
-              Write-Host "Binary not found, skipping: $bin"
+              Write-Host "Không tìm thấy: $bin — bỏ qua"
               continue
             }
             Write-Host "Branding: $bin"
 
-            # Embed icon (if available)
-            if (-not $skipIcon -and (Test-Path $icoPath)) {
-              & $rcedit $bin --set-icon $icoPath
-              if ($LASTEXITCODE -eq 0) {
-                Write-Host "  [+] Icon embedded"
-              } else {
-                Write-Host "  [!] Icon embedding failed (non-fatal)"
-              }
+            if (-not $noIcon -and (Test-Path $ico)) {
+              & $rcedit $bin --set-icon $ico
+              Write-Host "  icon: embedded"
             }
-
-            # Embed version strings
-            foreach ($key in $versionStrings.Keys) {
-              & $rcedit $bin --set-version-string $key $versionStrings[$key]
+            foreach ($k in $ver.Keys) {
+              & $rcedit $bin --set-version-string $k $ver[$k]
             }
-            Write-Host "  [+] Version strings embedded"
+            Write-Host "  version strings: embedded"
           }
+          Write-Host "Branding: OK"
 
-          Write-Host "Branding complete."
-
-      # ──────────────────────────────────────────────────────────────
-      # STEP 10 — Package release assets
-      # ──────────────────────────────────────────────────────────────
-      - name: Package release assets into yagichrome-win64.zip
+      # ══════════════════════════════════════════════════════════════
+      # STEP 11 — Đóng gói + tạo GitHub Release
+      # ══════════════════════════════════════════════════════════════
+      - name: Package release assets
         shell: pwsh
         run: |
-          $assetDir = "${{ github.workspace }}\build_assets"
-          New-Item -ItemType Directory -Force -Path $assetDir | Out-Null
+          $out = "${{ github.workspace }}\build_assets"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
 
           # Core binaries
           $files = @(
-            @{ Src = "$env:BUILD_OUT\chrome.exe";               Dst = "yagichrome.exe" },
-            @{ Src = "$env:BUILD_OUT\chrome.dll";               Dst = "chrome.dll" },
-            @{ Src = "$env:BUILD_OUT\chrome_proxy.exe";         Dst = "chrome_proxy.exe" },
-            @{ Src = "$env:BUILD_OUT\chrome_100_percent.pak";   Dst = "chrome_100_percent.pak" },
-            @{ Src = "$env:BUILD_OUT\chrome_200_percent.pak";   Dst = "chrome_200_percent.pak" },
-            @{ Src = "$env:BUILD_OUT\resources.pak";            Dst = "resources.pak" },
-            @{ Src = "$env:BUILD_OUT\icudtl.dat";               Dst = "icudtl.dat" },
-            @{ Src = "$env:BUILD_OUT\v8_context_snapshot.bin";  Dst = "v8_context_snapshot.bin" }
+            @{ S="$env:BUILD_OUT\chrome.exe";              D="yagichrome.exe" },
+            @{ S="$env:BUILD_OUT\chrome.dll";              D="chrome.dll" },
+            @{ S="$env:BUILD_OUT\chrome_proxy.exe";        D="chrome_proxy.exe" },
+            @{ S="$env:BUILD_OUT\chrome_100_percent.pak";  D="chrome_100_percent.pak" },
+            @{ S="$env:BUILD_OUT\chrome_200_percent.pak";  D="chrome_200_percent.pak" },
+            @{ S="$env:BUILD_OUT\resources.pak";           D="resources.pak" },
+            @{ S="$env:BUILD_OUT\icudtl.dat";              D="icudtl.dat" },
+            @{ S="$env:BUILD_OUT\v8_context_snapshot.bin"; D="v8_context_snapshot.bin" }
           )
-
           foreach ($f in $files) {
-            if (Test-Path $f.Src) {
-              Copy-Item $f.Src "$assetDir\$($f.Dst)"
-              Write-Host "  Packed: $($f.Dst)"
+            if (Test-Path $f.S) {
+              Copy-Item $f.S "$out\$($f.D)"
+              Write-Host "  + $($f.D)"
             } else {
-              Write-Host "  ::warning::Missing: $($f.Src)"
+              Write-Host "  ::warning:: Missing: $($f.S)"
             }
           }
 
-          # Locales (required for UI strings)
-          $localesDir = "$assetDir\locales"
-          New-Item -ItemType Directory -Force -Path $localesDir | Out-Null
+          # Locales
+          $loc = "$out\locales"
+          New-Item -ItemType Directory -Force -Path $loc | Out-Null
           if (Test-Path "$env:BUILD_OUT\locales") {
-            Copy-Item "$env:BUILD_OUT\locales\*.pak" $localesDir
-            Write-Host "  Packed locales"
+            Copy-Item "$env:BUILD_OUT\locales\*.pak" $loc
+            Write-Host "  + locales/"
           }
 
-          # Include goc.png logo (for local patcher)
-          $logoSrc = "${{ github.workspace }}\images\goc.png"
-          if (Test-Path $logoSrc) {
-            Copy-Item $logoSrc "$assetDir\goc.png"
-            Write-Host "  Packed goc.png"
-          }
+          # Logo
+          $logo = "${{ github.workspace }}\images\goc.png"
+          if (Test-Path $logo) { Copy-Item $logo "$out\goc.png"; Write-Host "  + goc.png" }
 
-          # Build metadata
-          $buildDate = (Get-Date -Format "yyyy-MM-dd HH:mm:ss UTC")
+          # Build info
           @"
-YagiChrome Build Metadata
-==========================
-Chromium Version : $env:CHROMIUM_TAG
-Build Date       : $buildDate
-Patch            : yagi_omnibox_badge.patch (Profile Badge in Omnibox)
-Target           : Windows x64 (Official Release)
-Workflow Run     : ${{ github.run_id }}
-Commit SHA       : ${{ github.sha }}
-"@ | Out-File "$assetDir\BUILD_INFO.txt"
+YagiChrome Build Info
+=====================
+Chromium : $env:CHROMIUM_TAG
+Date     : $(Get-Date -Format 'yyyy-MM-dd HH:mm UTC')
+Run      : ${{ github.run_number }}
+SHA      : ${{ github.sha }}
+Patch    : yagi_apply_patch.py (Python CRLF-safe patcher)
+Feature  : Omnibox Profile Badge — reads profile.name from Preferences
+"@ | Out-File "$out\BUILD_INFO.txt"
 
-          # Create zip
-          $zipPath = "${{ github.workspace }}\yagichrome-win64.zip"
-          Compress-Archive -Path "$assetDir\*" -DestinationPath $zipPath -Force
-          $zipSize = (Get-Item $zipPath).Length / 1MB
-          Write-Host "Package created: yagichrome-win64.zip ($([math]::Round($zipSize, 1)) MB)"
+          # Zip
+          $zip = "${{ github.workspace }}\yagichrome-win64.zip"
+          Compress-Archive -Path "$out\*" -DestinationPath $zip -Force
+          $mb = [math]::Round((Get-Item $zip).Length/1MB, 1)
+          Write-Host "Package: yagichrome-win64.zip ($mb MB)"
 
-      # ──────────────────────────────────────────────────────────────
-      # STEP 11 — Create/Update GitHub Release
-      # Uses a dynamic tag based on Chromium version + run number
-      # ──────────────────────────────────────────────────────────────
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: yagichrome-win64.zip
-          name: "YagiChrome ${{ env.CHROMIUM_TAG }} — Omnibox Badge Build"
+          name: "YagiChrome ${{ env.CHROMIUM_TAG }} — Build #${{ github.run_number }}"
           tag_name: "yagi-${{ env.CHROMIUM_TAG }}-r${{ github.run_number }}"
           body: |
-            ## YagiChrome Patched Release
+            ## YagiChrome — Omnibox Profile Badge Build
 
-            **Chromium Base:** `${{ env.CHROMIUM_TAG }}`
-            **Build:** `#${{ github.run_number }}` (`${{ github.sha }}`)
+            **Chromium:** `${{ env.CHROMIUM_TAG }}`
+            **Build:** `#${{ github.run_number }}` · `${{ github.sha }}`
 
-            ### What's patched
-            - **Omnibox Profile Badge** — `LocationIconView` reads `profile.name` from the
-              active Profile's `PrefService` and renders it as a capsule label next to the
-              lock icon on every HTTPS page. Controlled by `_inject_profile_name()` in
-              `cloakbrowser/browser.py`. Vanilla profiles (no name injected) are unaffected.
+            ### Tính năng đã patch
+            - **Omnibox Profile Badge** — `LocationIconView` đọc `profile.name`
+              từ `PrefService` và hiển thị dạng capsule label cạnh ổ khóa
+              trên **mọi trang web** (không chỉ HTTPS)
+            - Patch áp dụng bằng `patches/yagi_apply_patch.py` (Python, CRLF-safe)
+              thay vì `git apply` để tránh lỗi line endings trên Windows runner
 
-            ### How to deploy
-            1. Extract `yagichrome-win64.zip`
-            2. Replace the matching files in your CloakBrowser v146 installation directory:
-               `C:\Users\<NAME>\.cloakbrowser\browsers\yagichrome\146\`
-            3. Run `yagi_patcher.py goc.png` to embed the YagiChrome logo and version strings
-               (requires `rcedit` and `ffmpeg` locally — see README)
-            4. Launch via `cloakbrowser.launch_persistent_context(profile_name="YourBadgeName")`
+            ### Deploy
+            1. Giải nén `yagichrome-win64.zip` vào thư mục CloakBrowser v146
+            2. Chạy `yagi_patcher.py goc.png` để nhúng logo cục bộ (nếu cần)
+            3. Dùng `launch_persistent_context(profile_name="TênBadge")` từ Python
 
-            ### Files included
-            | File | Description |
-            |------|-------------|
-            | `yagichrome.exe` | Main browser executable (patched) |
-            | `chrome.dll` | Browser logic DLL (patched) |
+            | File | Mô tả |
+            |------|-------|
+            | `yagichrome.exe` | Executable chính (đã patch) |
+            | `chrome.dll` | Browser logic (đã patch) |
             | `chrome_proxy.exe` | Proxy launcher |
-            | `*.pak` | UI resources (locales, icons) |
-            | `icudtl.dat` | ICU locale data |
-            | `v8_context_snapshot.bin` | V8 snapshot |
-            | `locales/*.pak` | Localisation packs |
-            | `goc.png` | YagiChrome brand logo (for local patching) |
-            | `BUILD_INFO.txt` | Build metadata |
+            | `locales/` | Gói ngôn ngữ |
+            | `goc.png` | Logo YagiChrome |
+            | `BUILD_INFO.txt` | Metadata build |
           draft: false
           prerelease: false
         env:
