@@ -46,10 +46,13 @@ jobs:
           $env:PATH = "C:\depot_tools;" + $env:PATH
           mkdir C:\chromium
           cd C:\chromium
-          # Fetch Chromium 146.0.x (substitute with actual version tag)
-          fetch --no-history chromium
+          # Clone only the exact tag with depth 1 (highly optimized, fast, and saves disk space)
+          git clone --depth 1 --branch 146.0.7680.177 https://chromium.googlesource.com/chromium/src.git src
           cd src
-          git checkout -b build-branch refs/tags/146.0.7680.177
+          # Configure gclient to recognize our src checkout
+          gclient config --unmanaged https://chromium.googlesource.com/chromium/src.git
+          # Sync dependencies matching this tag with shallow option
+          gclient sync --no-history --shallow
 
       - name: Apply C++ Patches
         run: |
