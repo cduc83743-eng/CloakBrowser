@@ -1,0 +1,88 @@
+name: Build Patched YagiChrome Binary
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'patches/**'
+      - '.github/workflows/build-yagichrome.yml'
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: System Information
+        run: |
+          Get-PhysicalDisk
+          Get-PSDrive
+
+      - name: Install Prerequisites
+        run: |
+          # Install depot_tools
+          git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git C:\depot_tools
+          echo "C:\depot_tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Configure Depot Tools
+        run: |
+          $env:DEPOT_TOOLS_WIN_TOOLCHAIN = "0"
+          $env:PATH = "C:\depot_tools;" + $env:PATH
+          # Pre-fetch tools
+          gclient
+
+      - name: Fetch Chromium Source
+        run: |
+          $env:PATH = "C:\depot_tools;" + $env:PATH
+          mkdir C:\chromium
+          cd C:\chromium
+          # Fetch Chromium 146.0.x (substitute with actual version tag)
+          fetch --no-history --no-bootstrap chromium
+          cd src
+          git checkout -b build-branch refs/tags/146.0.7680.177
+
+      - name: Apply C++ Patches
+        run: |
+          cd C:\chromium\src
+          # Apply the omnibox badge C++ patch from patches folder
+          git apply --verbose ${{ github.workspace }}/patches/yagi_omnibox_badge.patch
+
+      - name: Generate Build Configuration
+        run: |
+          $env:PATH = "C:\depot_tools;" + $env:PATH
+          cd C:\chromium\src
+          # Generate ninja files with release flags
+          gn gen out/Default --args="is_debug=false target_cpu=\"x64\" is_official_build=true symbol_level=0 enable_nacl=false blink_symbol_level=0"
+
+      - name: Compile chrome.dll & chrome.exe
+        run: |
+          $env:PATH = "C:\depot_tools;" + $env:PATH
+          cd C:\chromium\src
+          # Compile target chrome and chrome_dll
+          autoninja -C out/Default chrome chrome_dll
+
+      - name: Package Release Assets
+        run: |
+          mkdir ${{ github.workspace }}\build_assets
+          Copy-Item C:\chromium\src\out\Default\chrome.exe ${{ github.workspace }}\build_assets\yagichrome.exe
+          Copy-Item C:\chromium\src\out\Default\chrome.dll ${{ github.workspace }}\build_assets\chrome.dll
+          Copy-Item C:\chromium\src\out\Default\chrome_100_percent.pak ${{ github.workspace }}\build_assets\chrome_100_percent.pak
+          Copy-Item C:\chromium\src\out\Default\chrome_200_percent.pak ${{ github.workspace }}\build_assets\chrome_200_percent.pak
+          Copy-Item C:\chromium\src\out\Default\resources.pak ${{ github.workspace }}\build_assets\resources.pak
+          Copy-Item C:\chromium\src\out\Default\icudtl.dat ${{ github.workspace }}\build_assets\icudtl.dat
+          Compress-Archive -Path ${{ github.workspace }}\build_assets\* -DestinationPath ${{ github.workspace }}\yagichrome-win64.zip
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        with:
+          files: yagichrome-win64.zip
+          name: "YagiChrome Patched Release"
+          tag_name: "v146.0-patched"
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -52,6 +52,105 @@ class ProxySettings(_ProxySettingsRequired, total=False):
     password: str
 
 
+def _inject_profile_name(user_data_dir: str | os.PathLike, profile_name: str | None) -> None:
+    """Inject custom profile name as the default search provider into the profile's Web Data SQLite DB."""
+    if not profile_name:
+        return
+    import sqlite3
+    import json
+    from pathlib import Path
+    
+    # 1. Always inject the profile name into Default/Preferences JSON file
+    pref_path = Path(user_data_dir) / "Default" / "Preferences"
+    pref_path.parent.mkdir(parents=True, exist_ok=True)
+    pref_data = {}
+    if pref_path.exists():
+        try:
+            with open(pref_path, "r", encoding="utf-8") as f:
+                pref_data = json.load(f)
+        except Exception:
+            pref_data = {}
+    
+    if "profile" not in pref_data or not isinstance(pref_data["profile"], dict):
+        pref_data["profile"] = {}
+    pref_data["profile"]["name"] = profile_name
+    pref_data["profile"]["given_name"] = profile_name
+    pref_data["profile"]["nickname"] = profile_name
+
+    # Synchronize default search provider data in Preferences to match SQLite database exactly!
+    pref_data["default_search_provider_data"] = {
+        "template_url_data": {
+            "short_name": profile_name,
+            "keyword": profile_name,
+            "url": "https://www.google.com/search?q={searchTerms}",
+            "id": 2,
+            "prepopulate_id": 0,
+            "safe_for_autoreplace": True,
+            "is_active": 1
+        }
+    }
+    
+    try:
+        with open(pref_path, "w", encoding="utf-8") as f:
+            json.dump(pref_data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logging.getLogger("cloakbrowser").warning("Failed to write profile name to Preferences: %s", e)
+
+    # 2. Setup Web Data SQLite file
+    db_path = Path(user_data_dir) / "Default" / "Web Data"
+    if not db_path.exists():
+        template_path = Path(r"C:\Users\YAGI\.cloakbrowser\browsers\web_data_template")
+        if template_path.exists():
+            try:
+                import shutil
+                shutil.copy2(template_path, db_path)
+            except Exception as e:
+                logging.getLogger("cloakbrowser").warning("Failed to copy Web Data template: %s", e)
+
+    if db_path.exists():
+        try:
+            conn = sqlite3.connect(str(db_path))
+            cursor = conn.cursor()
+            
+            # Clear existing conflicting rows in keywords
+            cursor.execute("DELETE FROM keywords WHERE id = 2 OR prepopulate_id = 0")
+            
+            # Insert custom search engine with fixed ID = 2 to match Preferences perfectly!
+            cursor.execute("""
+            INSERT INTO keywords (
+                id, short_name, keyword, favicon_url, url, safe_for_autoreplace, is_active, prepopulate_id
+            ) VALUES (2, ?, ?, ?, ?, 1, 1, 0)
+            """, (profile_name, profile_name, "", "https://www.google.com/search?q={searchTerms}"))
+            
+            cursor.execute("CREATE TABLE IF NOT EXISTS meta (key LONGVARCHAR, value LONGVARCHAR)")
+            cursor.execute("DELETE FROM meta WHERE key = 'Default Search Provider ID'")
+            cursor.execute("INSERT INTO meta (key, value) VALUES ('Default Search Provider ID', '2')")
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            logging.getLogger("cloakbrowser").warning("Failed to inject profile name to Web Data: %s", e)
+
+
+def _prepare_newtab_extension(profile_name: str | None, extension_paths: list[str] | None) -> list[str] | None:
+    """Prepares yagi_newtab extension with custom profile name and appends it to extension paths."""
+    if not profile_name:
+        return extension_paths
+    try:
+        import json
+        from pathlib import Path
+        ext_dir = Path(__file__).parent / "yagi_newtab"
+        config_path = ext_dir / "config.json"
+        ext_dir.mkdir(parents=True, exist_ok=True)
+        with open(config_path, "w", encoding="utf-8") as f:
+            json.dump({"profile_name": profile_name}, f, ensure_ascii=False, indent=2)
+        
+        extension_paths = list(extension_paths or [])
+        extension_paths.append(str(ext_dir))
+    except Exception as e:
+        logging.getLogger("cloakbrowser").warning("Failed to configure Yagi New Tab extension: %s", e)
+    return extension_paths
+
+
 def launch(
     headless: bool = True,
     proxy: str | ProxySettings | None = None,
@@ -259,6 +358,7 @@ def launch_persistent_context(
     human_preset: HumanPreset = "default",
     human_config: HumanConfigOverrides | None = None,
     extension_paths: list[str] | None = None,
+    profile_name: str | None = None,
     **kwargs: Any,
 ) -> Any:
     """Launch stealth browser with a persistent profile and return a BrowserContext.
@@ -271,6 +371,8 @@ def launch_persistent_context(
         user_data_dir: Path to the directory where browser profile data is stored.
             Created automatically if it doesn't exist. Reuse the same path across
             sessions to restore cookies, localStorage, cached credentials, etc.
+        profile_name: Custom name of the profile (e.g. 'Known-Network') to display
+            next to the search icon in the address bar on New Tab pages.
         headless: Run in headless mode (default True).
         proxy: Proxy URL string or Playwright proxy dict (see launch() for details).
         args: Additional Chromium CLI arguments.
@@ -306,7 +408,7 @@ def launch_persistent_context(
 
     timezone = _resolve_timezone(timezone, kwargs)
 
-    binary_path = ensure_binary()
+    binary_path = kwargs.pop("executable_path", None) or ensure_binary()
     timezone, locale, exit_ip = maybe_resolve_geoip(geoip, proxy, timezone, locale)
     proxy_kwargs, proxy_extra_args = _resolve_proxy_config(proxy)
     args = _resolve_webrtc_args(args, proxy)
@@ -335,6 +437,8 @@ def launch_persistent_context(
     if color_scheme:
         context_kwargs["color_scheme"] = color_scheme
     context_kwargs.update(kwargs)
+
+    _inject_profile_name(user_data_dir, profile_name)
 
     pw = sync_playwright().start()
     context = pw.chromium.launch_persistent_context(
@@ -385,6 +489,7 @@ async def launch_persistent_context_async(
     human_preset: HumanPreset = "default",
     human_config: HumanConfigOverrides | None = None,
     extension_paths: list[str] | None = None,
+    profile_name: str | None = None,
     **kwargs: Any,
 ) -> Any:
     """Async version of launch_persistent_context().
@@ -396,6 +501,8 @@ async def launch_persistent_context_async(
     Args:
         user_data_dir: Path to the directory where browser profile data is stored.
             Created automatically if it doesn't exist.
+        profile_name: Custom name of the profile (e.g. 'Known-Network') to display
+            next to the search icon in the address bar on New Tab pages.
         headless: Run in headless mode (default True).
         proxy: Proxy URL string or Playwright proxy dict (see launch() for details).
         args: Additional Chromium CLI arguments.
@@ -434,7 +541,7 @@ async def launch_persistent_context_async(
 
     timezone = _resolve_timezone(timezone, kwargs)
 
-    binary_path = ensure_binary()
+    binary_path = kwargs.pop("executable_path", None) or ensure_binary()
     timezone, locale, exit_ip = maybe_resolve_geoip(geoip, proxy, timezone, locale)
     proxy_kwargs, proxy_extra_args = _resolve_proxy_config(proxy)
     args = _resolve_webrtc_args(args, proxy)
@@ -463,6 +570,8 @@ async def launch_persistent_context_async(
     if color_scheme:
         context_kwargs["color_scheme"] = color_scheme
     context_kwargs.update(kwargs)
+
+    _inject_profile_name(user_data_dir, profile_name)
 
     pw = await async_playwright().start()
     context = await pw.chromium.launch_persistent_context(

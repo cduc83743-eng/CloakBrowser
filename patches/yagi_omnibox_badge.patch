@@ -1,0 +1,62 @@
+diff --git a/chrome/browser/ui/views/location_bar/location_icon_view.cc b/chrome/browser/ui/views/location_bar/location_icon_view.cc
+index a12b3c4..d5e6f78 100644
+--- a/chrome/browser/ui/views/location_bar/location_icon_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_icon_view.cc
+@@ -12,6 +12,8 @@
+ #include "chrome/browser/ui/views/page_info/page_info_bubble_view.h"
+ #include "components/security_state/core/security_state.h"
+ #include "ui/views/controls/label.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_attributes_storage.h"
+ 
+ LocationIconView::LocationIconView(
+     const gfx::FontList& font_list,
+@@ -29,6 +31,19 @@ LocationIconView::LocationIconView(
+   SetElideBehavior(gfx::ELIDE_MIDDLE);
+ }
+ 
++std::u16string LocationIconView::GetCustomProfileName() const {
++  // Retrieve custom profile name from local Preferences
++  Profile* profile = delegate_->GetProfile();
++  if (profile) {
++    std::string profile_name = profile->GetPrefs()->GetString("profile.name");
++    if (!profile_name.empty()) {
++      return std::u16string(profile_name.begin(), profile_name.end());
++    }
++  }
++  return std::u16string();
++}
++
+ bool LocationIconView::ShouldShowLabel() const {
+-  // Force return true to always show the Site Security chip text as the Custom Profile Name Badge
+-  return true;
++  // Always show the label when a profile name is configured
++  return !GetCustomProfileName().empty();
+ }
+ 
+ std::u16string LocationIconView::GetText() const {
+-  // Override the default security text (e.g. Connection Secure) with our custom Profile Badge name
+-  std::u16string custom_name = GetCustomProfileName();
+-  if (!custom_name.empty()) {
+-    return custom_name;
+-  }
+-  return IconLabelBubbleView::GetText();
++  std::u16string custom_name = GetCustomProfileName();
++  if (!custom_name.empty()) {
++    return custom_name;
++  }
++  return IconLabelBubbleView::GetText();
+ }
+diff --git a/chrome/browser/ui/views/location_bar/location_icon_view.h b/chrome/browser/ui/views/location_bar/location_icon_view.h
+index e56b7c9..f67c8d9 100644
+--- a/chrome/browser/ui/views/location_bar/location_icon_view.h
++++ b/chrome/browser/ui/views/location_bar/location_icon_view.h
+@@ -23,6 +23,8 @@ class LocationIconView : public IconLabelBubbleView {
+   std::u16string GetText() const override;
+   bool ShouldShowLabel() const override;
+ 
++  std::u16string GetCustomProfileName() const;
++
+  private:
+   raw_ptr<Delegate> delegate_;
+ };

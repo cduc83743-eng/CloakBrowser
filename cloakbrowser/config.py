@@ -121,7 +121,8 @@ def get_cache_dir() -> Path:
 def get_binary_dir(version: str | None = None) -> Path:
     """Return the directory for a Chromium version binary."""
     v = version or get_chromium_version()
-    return get_cache_dir() / f"chromium-{v}"
+    major_version = v.split(".")[0]
+    return get_cache_dir() / "browsers" / "yagichrome" / major_version
 
 
 def get_binary_path(version: str | None = None) -> Path:
@@ -132,7 +133,7 @@ def get_binary_path(version: str | None = None) -> Path:
         # macOS: Chromium.app bundle
         return binary_dir / "Chromium.app" / "Contents" / "MacOS" / "Chromium"
     elif platform.system() == "Windows":
-        return binary_dir / "chrome.exe"
+        return binary_dir / "yagichrome.exe"
     else:
         # Linux: flat binary
         return binary_dir / "chrome"
