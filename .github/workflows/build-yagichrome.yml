@@ -9,6 +9,9 @@ on:
       - '.github/workflows/build-yagichrome.yml'
   workflow_dispatch:
 
+env:
+  DEPOT_TOOLS_WIN_TOOLCHAIN: "0"
+
 jobs:
   build-windows:
     runs-on: windows-2022
