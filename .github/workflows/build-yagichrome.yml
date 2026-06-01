@@ -60,8 +60,8 @@ jobs:
       - name: Apply C++ Patches
         run: |
           cd C:\chromium\src
-          # Apply the omnibox badge C++ patch from patches folder
-          git apply --verbose ${{ github.workspace }}/patches/yagi_omnibox_badge.patch
+          # Apply the omnibox badge C++ patch using our robust Python script
+          python ${{ github.workspace }}/patches/apply_yagi_patch.py
 
       - name: Generate Build Configuration
         run: |
