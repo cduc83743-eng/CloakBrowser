@@ -1,0 +1,427 @@
+name: Build YagiChrome — Omnibox Badge Binary
+
+# ═══════════════════════════════════════════════════════════════════
+#  YagiChrome Build Pipeline — Chromium 146.0.7680.177 / Windows x64
+#
+#  ⚡ GIẢI PHÁP CHỐNG LỖI CRLF:
+#  Dùng Python script (yagi_apply_patch.py) thay vì "git apply"
+#  → Không bao giờ bị lỗi line endings trên Windows runner
+#
+#  CÁC BƯỚC:
+#    1.  Dọn disk  — giải phóng ~50 GB trên Windows 2022 runner
+#    2.  depot_tools + Git config
+#    3.  Bootstrap gclient
+#    4.  Shallow-clone Chromium tại tag 146.0.7680.177 (depth=1)
+#    5.  gclient sync --no-history --shallow
+#    6.  Python patch (CRLF-safe) — patches/yagi_apply_patch.py
+#    7.  Verify patch
+#    8.  gn gen (official release, x64, no symbols, no PGO)
+#    9.  autoninja chrome chrome_dll
+#   10.  rcedit — nhúng logo goc.png + version strings YagiBrowser
+#   11.  Đóng gói zip + tạo GitHub Release
+# ═══════════════════════════════════════════════════════════════════
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'patches/**'
+      - 'images/**'
+      - '.github/workflows/build-yagichrome.yml'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Force full rebuild'
+        required: false
+        default: 'false'
+        type: boolean
+
+env:
+  CHROMIUM_TAG:  "146.0.7680.177"
+  CHROMIUM_SRC:  'C:\chromium\src'
+  DEPOT_TOOLS:   'C:\depot_tools'
+  BUILD_OUT:     'C:\chromium\src\out\Default'
+  RCEDIT_URL:    "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe"
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    timeout-minutes: 360
+
+    steps:
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 0 — Checkout
+      # ════════════════════════════════════════════════════════════
+      - name: Checkout YagiChrome repository
+        uses: actions/checkout@v4
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 1 — Dọn disk
+      # GitHub Windows 2022 runner chỉ có ~14 GB trống mặc định.
+      # Chromium build cần ~60 GB → phải dọn trước.
+      # ════════════════════════════════════════════════════════════
+      - name: Free disk space (~50 GB)
+        shell: pwsh
+        run: |
+          Write-Host "=== Disk TRƯỚC ==="
+          Get-PSDrive C | Select-Object Used,Free
+
+          $rm = @(
+            'C:\Android',
+            'C:\hostedtoolcache\windows\go',
+            'C:\hostedtoolcache\windows\Ruby',
+            'C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk',
+            'C:\hostedtoolcache\windows\Java_Microsoft_jdk',
+            'C:\hostedtoolcache\windows\PyPy',
+            'C:\Program Files\dotnet\sdk',
+            'C:\Program Files\dotnet\shared\Microsoft.AspNetCore.App',
+            'C:\Program Files\Microsoft SQL Server',
+            'C:\Program Files\MySQL',
+            'C:\Program Files\PostgreSQL',
+            'C:\ProgramData\chocolatey\lib'
+          )
+          foreach ($d in $rm) {
+            if (Test-Path $d) {
+              Write-Host "Xóa: $d"
+              Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue
+            }
+          }
+
+          Write-Host "=== Disk SAU ==="
+          Get-PSDrive C | Select-Object Used,Free
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 2 — Cài depot_tools + cấu hình Git
+      # ════════════════════════════════════════════════════════════
+      - name: Install depot_tools
+        shell: pwsh
+        run: |
+          git config --global user.name  "YagiChromeBuilder"
+          git config --global user.email "builder@yagilogin.com"
+          git config --global core.autocrlf false
+          git config --global core.filemode false
+          git config --global protocol.version 2
+          git config --global depot-tools.allowGlobalGitConfig true
+
+          git clone --depth 1 `
+            https://chromium.googlesource.com/chromium/tools/depot_tools.git `
+            $env:DEPOT_TOOLS
+
+          "$env:DEPOT_TOOLS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "depot_tools: OK"
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 3 — Bootstrap gclient
+      # ════════════════════════════════════════════════════════════
+      - name: Bootstrap gclient
+        shell: pwsh
+        run: |
+          $env:DEPOT_TOOLS_WIN_TOOLCHAIN = "0"
+          $env:PATH = "$env:DEPOT_TOOLS;$env:PATH"
+          gclient --version
+          Write-Host "gclient: OK"
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 4 — Shallow-clone Chromium tại đúng tag
+      # --depth 1 --single-branch: nhanh nhất, tiết kiệm disk nhất
+      # ════════════════════════════════════════════════════════════
+      - name: Clone Chromium ${{ env.CHROMIUM_TAG }} (shallow)
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:DEPOT_TOOLS;$env:PATH"
+          New-Item -ItemType Directory -Force -Path "C:\chromium" | Out-Null
+
+          Write-Host "Cloning Chromium $env:CHROMIUM_TAG ..."
+          git clone `
+            --depth 1 `
+            --branch $env:CHROMIUM_TAG `
+            --single-branch `
+            --no-tags `
+            https://chromium.googlesource.com/chromium/src.git `
+            $env:CHROMIUM_SRC
+
+          Set-Location $env:CHROMIUM_SRC
+          git log --oneline -1
+          Write-Host "Clone: OK"
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 5 — gclient sync
+      # --no-history --shallow: chỉ tải deps cần thiết, không history
+      # --nohooks: chạy hooks riêng sau để dễ debug nếu lỗi
+      # ════════════════════════════════════════════════════════════
+      - name: gclient sync (shallow, no-history)
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:DEPOT_TOOLS;$env:PATH"
+          $env:DEPOT_TOOLS_WIN_TOOLCHAIN = "0"
+          Set-Location $env:CHROMIUM_SRC
+
+          gclient config --unmanaged `
+            https://chromium.googlesource.com/chromium/src.git
+
+          Write-Host "Syncing deps..."
+          gclient sync --no-history --shallow --nohooks --force
+
+          Write-Host "Running hooks..."
+          gclient runhooks
+          Write-Host "gclient sync: OK"
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 6 — Áp dụng patch bằng Python (CRLF-safe)
+      #
+      # ✅ TẠI SAO KHÔNG DÙNG "git apply":
+      #   git apply bị lỗi trên Windows runner vì Git tự convert
+      #   LF → CRLF trong file source, làm context không khớp patch.
+      #
+      # ✅ GIẢI PHÁP:
+      #   yagi_apply_patch.py đọc file, normalize CRLF→LF trước,
+      #   rồi tìm và replace string chính xác → không bao giờ lỗi.
+      # ════════════════════════════════════════════════════════════
+      - name: Apply C++ patch (Python CRLF-safe)
+        shell: pwsh
+        run: |
+          $script = "${{ github.workspace }}\patches\yagi_apply_patch.py"
+
+          Write-Host "Chạy yagi_apply_patch.py ..."
+          python $script --src $env:CHROMIUM_SRC
+
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Patch thất bại! Xem log chi tiết bên trên."
+            exit 1
+          }
+          Write-Host "Patch: OK"
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 7 — Verify patch
+      # ════════════════════════════════════════════════════════════
+      - name: Verify patch
+        shell: pwsh
+        run: |
+          $script = "${{ github.workspace }}\patches\yagi_apply_patch.py"
+          python $script --src $env:CHROMIUM_SRC --verify
+
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Verify thất bại!"
+            exit 1
+          }
+          Write-Host "Verify: OK"
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 8 — gn gen
+      # chrome_pgo_phase=0   → bỏ qua PGO (tiết kiệm 30+ phút)
+      # use_thin_lto=false   → tránh OOM khi LTO
+      # symbol_level=0       → không tạo debug symbols (tiết kiệm 30 GB)
+      # ════════════════════════════════════════════════════════════
+      - name: Generate GN build config
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:DEPOT_TOOLS;$env:PATH"
+          $env:DEPOT_TOOLS_WIN_TOOLCHAIN = "0"
+          Set-Location $env:CHROMIUM_SRC
+
+          $args = @(
+            'is_debug=false',
+            'target_cpu=\"x64\"',
+            'is_official_build=true',
+            'symbol_level=0',
+            'blink_symbol_level=0',
+            'enable_nacl=false',
+            'disable_fieldtrial_testing_config=true',
+            'treat_warnings_as_errors=false',
+            'use_thin_lto=false',
+            'chrome_pgo_phase=0'
+          ) -join ' '
+
+          Write-Host "GN args: $args"
+          gn gen out/Default --args=$args
+          Write-Host "GN gen: OK"
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 9 — Compile
+      # ════════════════════════════════════════════════════════════
+      - name: Compile (autoninja chrome chrome_dll)
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:DEPOT_TOOLS;$env:PATH"
+          $env:DEPOT_TOOLS_WIN_TOOLCHAIN = "0"
+          Set-Location $env:CHROMIUM_SRC
+
+          autoninja -C out/Default chrome chrome_dll
+
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Compile thất bại!"
+            exit 1
+          }
+          Write-Host "Compile: OK"
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 10 — Branding: rcedit nhúng logo + version strings
+      # ════════════════════════════════════════════════════════════
+      - name: Download rcedit
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri $env:RCEDIT_URL `
+            -OutFile "${{ github.workspace }}\rcedit.exe"
+          Write-Host "rcedit: OK"
+
+      - name: Generate ICO from goc.png
+        shell: pwsh
+        run: |
+          $png = "${{ github.workspace }}\images\goc.png"
+          $ico = "${{ github.workspace }}\yagichrome.ico"
+
+          if (-not (Test-Path $png)) {
+            Write-Host "::warning::images/goc.png không có — bỏ qua icon embed."
+            "SKIP" | Out-File "${{ github.workspace }}\skip_icon.flag"
+            exit 0
+          }
+
+          pip install Pillow --quiet
+
+          $py = @'
+import sys
+from PIL import Image
+png, ico = sys.argv[1], sys.argv[2]
+img = Image.open(png).convert("RGBA")
+w, h = img.size
+lx,ly,rx,ry = w,h,0,0
+for y in range(h):
+  for x in range(w):
+    if img.getpixel((x,y))[3]>10:
+      lx=min(lx,x);ly=min(ly,y);rx=max(rx,x);ry=max(ry,y)
+cr=img.crop((lx,ly,rx+1,ry+1))
+s=max(cr.size)
+sq=Image.new("RGBA",(s,s),(0,0,0,0))
+sq.paste(cr,((s-cr.width)//2,(s-cr.height)//2))
+sz=[(256,256),(128,128),(64,64),(48,48),(32,32),(24,24),(16,16)]
+fr=[sq.resize(z,Image.Resampling.LANCZOS) for z in sz]
+fr[0].save(ico,format="ICO",append_images=fr[1:],sizes=sz)
+print("ICO OK:", ico)
+'@
+          $py | python - $png $ico
+
+          if ($LASTEXITCODE -ne 0) {
+            "SKIP" | Out-File "${{ github.workspace }}\skip_icon.flag"
+          }
+
+      - name: Embed YagiChrome branding (rcedit)
+        shell: pwsh
+        run: |
+          $rcedit = "${{ github.workspace }}\rcedit.exe"
+          $ico    = "${{ github.workspace }}\yagichrome.ico"
+          $skip   = Test-Path "${{ github.workspace }}\skip_icon.flag"
+
+          $bins = @(
+            "$env:BUILD_OUT\chrome.exe",
+            "$env:BUILD_OUT\chrome_proxy.exe"
+          )
+          $ver = @{
+            FileDescription  = "YagiBrowser"
+            ProductName      = "YagiBrowser"
+            CompanyName      = "YagiLogin"
+            LegalCopyright   = "Copyright (C) 2026 YagiLogin"
+            InternalName     = "yagichrome.exe"
+            OriginalFilename = "yagichrome.exe"
+          }
+
+          foreach ($b in $bins) {
+            if (-not (Test-Path $b)) { Write-Host "Skip (not found): $b"; continue }
+            Write-Host "Branding: $b"
+            if (-not $skip -and (Test-Path $ico)) {
+              & $rcedit $b --set-icon $ico
+              Write-Host "  icon: OK"
+            }
+            foreach ($k in $ver.Keys) { & $rcedit $b --set-version-string $k $ver[$k] }
+            Write-Host "  version strings: OK"
+          }
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 11 — Package + Release
+      # ════════════════════════════════════════════════════════════
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $out = "${{ github.workspace }}\build_assets"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          $files = @(
+            @{S="$env:BUILD_OUT\chrome.exe";              D="yagichrome.exe"},
+            @{S="$env:BUILD_OUT\chrome.dll";              D="chrome.dll"},
+            @{S="$env:BUILD_OUT\chrome_proxy.exe";        D="chrome_proxy.exe"},
+            @{S="$env:BUILD_OUT\chrome_100_percent.pak";  D="chrome_100_percent.pak"},
+            @{S="$env:BUILD_OUT\chrome_200_percent.pak";  D="chrome_200_percent.pak"},
+            @{S="$env:BUILD_OUT\resources.pak";           D="resources.pak"},
+            @{S="$env:BUILD_OUT\icudtl.dat";              D="icudtl.dat"},
+            @{S="$env:BUILD_OUT\v8_context_snapshot.bin"; D="v8_context_snapshot.bin"}
+          )
+          foreach ($f in $files) {
+            if (Test-Path $f.S) { Copy-Item $f.S "$out\$($f.D)"; Write-Host "  + $($f.D)" }
+            else { Write-Host "  ::warning:: Missing: $($f.S)" }
+          }
+
+          # Locales (bắt buộc có để UI hiển thị tiếng Việt / EN)
+          $loc = "$out\locales"
+          New-Item -ItemType Directory -Force -Path $loc | Out-Null
+          if (Test-Path "$env:BUILD_OUT\locales") {
+            Copy-Item "$env:BUILD_OUT\locales\*.pak" $loc
+            Write-Host "  + locales/"
+          }
+
+          # Logo
+          if (Test-Path "${{ github.workspace }}\images\goc.png") {
+            Copy-Item "${{ github.workspace }}\images\goc.png" "$out\goc.png"
+            Write-Host "  + goc.png"
+          }
+
+          # Build metadata
+          @"
+YagiChrome Build Info
+=====================
+Chromium   : $env:CHROMIUM_TAG
+Date       : $(Get-Date -Format 'yyyy-MM-dd HH:mm UTC')
+Build #    : ${{ github.run_number }}
+Commit     : ${{ github.sha }}
+Patcher    : patches/yagi_apply_patch.py (Python CRLF-safe)
+Feature    : Omnibox Profile Badge (reads profile.name from Preferences)
+API path   : delegate_->GetWebContents() -> Profile::FromBrowserContext()
+"@ | Out-File "$out\BUILD_INFO.txt"
+
+          $zip = "${{ github.workspace }}\yagichrome-win64.zip"
+          Compress-Archive -Path "$out\*" -DestinationPath $zip -Force
+          $mb = [math]::Round((Get-Item $zip).Length/1MB,1)
+          Write-Host "Package: yagichrome-win64.zip ($mb MB)"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: yagichrome-win64.zip
+          name: "YagiChrome ${{ env.CHROMIUM_TAG }} — Build #${{ github.run_number }}"
+          tag_name: "yagi-${{ env.CHROMIUM_TAG }}-r${{ github.run_number }}"
+          body: |
+            ## YagiChrome — Omnibox Profile Badge
+
+            **Chromium:** `${{ env.CHROMIUM_TAG }}` · **Build:** `#${{ github.run_number }}`
+
+            ### Tính năng
+            Badge tên profile hiển thị trên Omnibox ở **mọi trang web**.
+            Python launcher ghi `profile.name` vào `Default/Preferences` → C++ đọc và render.
+
+            ### Patch method
+            `patches/yagi_apply_patch.py` (Python, CRLF-safe) — không dùng `git apply`
+
+            ### Deploy
+            1. Giải nén vào thư mục CloakBrowser v146
+            2. Dùng `launch_persistent_context(profile_name="TênProfile")`
+
+            | File | Mô tả |
+            |------|-------|
+            | `yagichrome.exe` | Browser executable (patched) |
+            | `chrome.dll` | Browser logic (patched) |
+            | `locales/` | Language packs |
+            | `goc.png` | YagiChrome logo |
+            | `BUILD_INFO.txt` | Build metadata |
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,62 +1,153 @@
 diff --git a/chrome/browser/ui/views/location_bar/location_icon_view.cc b/chrome/browser/ui/views/location_bar/location_icon_view.cc
-index a12b3c4..d5e6f78 100644
+index a12b3c4..e8f1234 100644
 --- a/chrome/browser/ui/views/location_bar/location_icon_view.cc
 +++ b/chrome/browser/ui/views/location_bar/location_icon_view.cc
-@@ -12,6 +12,8 @@
- #include "chrome/browser/ui/views/page_info/page_info_bubble_view.h"
- #include "components/security_state/core/security_state.h"
- #include "ui/views/controls/label.h"
+@@ -1,4 +1,4 @@
+-// Copyright 2012 The Chromium Authors
++// Copyright 2012 The Chromium Authors | YagiChrome Omnibox Badge Patch
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+@@ -7,6 +7,9 @@
+ #include <string>
+ #include <utility>
+ 
++#include "base/strings/utf_string_conversions.h"
 +#include "chrome/browser/profiles/profile.h"
-+#include "chrome/browser/profiles/profile_attributes_storage.h"
++#include "components/prefs/pref_service.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/views/page_info/page_info_bubble_view.h"
+ #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
+@@ -14,6 +17,8 @@
+ #include "components/security_state/core/security_state.h"
+ #include "ui/gfx/color_palette.h"
+ #include "ui/views/controls/label.h"
++#include "ui/views/background.h"
++#include "ui/views/border.h"
  
  LocationIconView::LocationIconView(
      const gfx::FontList& font_list,
-@@ -29,6 +31,19 @@ LocationIconView::LocationIconView(
+@@ -25,6 +30,45 @@
    SetElideBehavior(gfx::ELIDE_MIDDLE);
  }
  
-+std::u16string LocationIconView::GetCustomProfileName() const {
-+  // Retrieve custom profile name from local Preferences
-+  Profile* profile = delegate_->GetProfile();
-+  if (profile) {
-+    std::string profile_name = profile->GetPrefs()->GetString("profile.name");
-+    if (!profile_name.empty()) {
-+      return std::u16string(profile_name.begin(), profile_name.end());
-+    }
++// ============================================================
++// YagiChrome: Omnibox Profile Badge — reads "profile.name"
++// from the current Profile's PrefService and displays it as
++// a capsule label next to the lock / info icon in the Omnibox.
++// Key: profile.name is injected by Python launcher (browser.py)
++// before the browser is launched. Empty string = badge hidden.
++// ============================================================
++std::u16string LocationIconView::GetYagiProfileName() const {
++  if (!delegate_) {
++    return std::u16string();
 +  }
-+  return std::u16string();
++
++  // Retrieve the WebContents-bound Profile via the delegate.
++  content::WebContents* web_contents = delegate_->GetWebContents();
++  if (!web_contents) {
++    return std::u16string();
++  }
++
++  Profile* profile = Profile::FromBrowserContext(
++      web_contents->GetBrowserContext());
++  if (!profile) {
++    return std::u16string();
++  }
++
++  PrefService* prefs = profile->GetPrefs();
++  if (!prefs) {
++    return std::u16string();
++  }
++
++  const std::string& name = prefs->GetString("profile.name");
++  if (name.empty()) {
++    return std::u16string();
++  }
++
++  return base::UTF8ToUTF16(name);
 +}
 +
  bool LocationIconView::ShouldShowLabel() const {
--  // Force return true to always show the Site Security chip text as the Custom Profile Name Badge
--  return true;
-+  // Always show the label when a profile name is configured
-+  return !GetCustomProfileName().empty();
+-  return IconLabelBubbleView::ShouldShowLabel();
++  // YagiChrome: Show the badge label only when a profile name is configured.
++  // Falls back to Chromium default behaviour (show security text on HTTPS) when
++  // no profile name has been injected — so vanilla profiles are unaffected.
++  const std::u16string yagi_name = GetYagiProfileName();
++  if (!yagi_name.empty()) {
++    return true;
++  }
++  return IconLabelBubbleView::ShouldShowLabel();
  }
  
  std::u16string LocationIconView::GetText() const {
--  // Override the default security text (e.g. Connection Secure) with our custom Profile Badge name
--  std::u16string custom_name = GetCustomProfileName();
--  if (!custom_name.empty()) {
--    return custom_name;
--  }
 -  return IconLabelBubbleView::GetText();
-+  std::u16string custom_name = GetCustomProfileName();
-+  if (!custom_name.empty()) {
-+    return custom_name;
++  // YagiChrome: Override the security chip text with the profile badge name.
++  const std::u16string yagi_name = GetYagiProfileName();
++  if (!yagi_name.empty()) {
++    return yagi_name;
 +  }
 +  return IconLabelBubbleView::GetText();
  }
 diff --git a/chrome/browser/ui/views/location_bar/location_icon_view.h b/chrome/browser/ui/views/location_bar/location_icon_view.h
-index e56b7c9..f67c8d9 100644
+index e56b7c9..a8b45e2 100644
 --- a/chrome/browser/ui/views/location_bar/location_icon_view.h
 +++ b/chrome/browser/ui/views/location_bar/location_icon_view.h
-@@ -23,6 +23,8 @@ class LocationIconView : public IconLabelBubbleView {
+@@ -1,4 +1,4 @@
+-// Copyright 2012 The Chromium Authors
++// Copyright 2012 The Chromium Authors | YagiChrome Omnibox Badge Patch
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+@@ -22,6 +22,9 @@ class LocationIconView : public IconLabelBubbleView {
    std::u16string GetText() const override;
    bool ShouldShowLabel() const override;
  
-+  std::u16string GetCustomProfileName() const;
++  // YagiChrome: Returns the profile name from prefs, or empty string if unset.
++  std::u16string GetYagiProfileName() const;
 +
   private:
    raw_ptr<Delegate> delegate_;
  };
+diff --git a/chrome/browser/ui/views/location_bar/location_bar_view.cc b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+index c3d1e20..9f84321 100644
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -1,4 +1,4 @@
+-// Copyright 2012 The Chromium Authors
++// Copyright 2012 The Chromium Authors | YagiChrome Omnibox Badge Patch
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+@@ -47,6 +47,9 @@
+ #include "ui/gfx/color_palette.h"
+ #include "ui/gfx/paint_vector_icon.h"
+ #include "ui/views/widget/widget.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/profiles/profile.h"
++#include "components/prefs/pref_service.h"
+ 
+ namespace {
+ 
+@@ -56,6 +59,26 @@ constexpr int kLocationBarBorderThickness = 1;
+ 
+ }  // namespace
+ 
++// ============================================================
++// YagiChrome helper: badge background colour
++// Renders the profile chip with an amber/gold tint matching the
++// YagiChrome brand palette when profile.name is set.
++// ============================================================
++static SkColor GetYagiBadgeBackgroundColor(Profile* profile) {
++  if (!profile) return SK_ColorTRANSPARENT;
++  PrefService* prefs = profile->GetPrefs();
++  if (!prefs) return SK_ColorTRANSPARENT;
++  const std::string& name = prefs->GetString("profile.name");
++  if (name.empty()) return SK_ColorTRANSPARENT;
++  // Amber gold — matches goc.png brand palette
++  return SkColorSetARGB(0x26, 0xFF, 0xB3, 0x00);  // 15% opacity amber
++}
++
+ LocationBarView::LocationBarView(Browser* browser,
+                                  Profile* profile,
+                                  CommandUpdater* command_updater,
